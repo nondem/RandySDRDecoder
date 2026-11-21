@@ -208,6 +208,18 @@ Contributions are welcome! Please feel free to submit a Pull Request.
 - Audio capture powered by **NAudio** library
 - Inspired by the digital radio communication community
 
+## LLM Agent Support
+
+This repository includes comprehensive documentation for LLM agents:
+
+- **[LLM_AGENT_README.md](LLM_AGENT_README.md)** - Primary guide for agent onboarding
+- **[AGENT_QUICKSTART.md](AGENT_QUICKSTART.md)** - Quick reference for daily tasks
+- **[AGENT_WORKFLOW.md](AGENT_WORKFLOW.md)** - Detailed workflow procedures
+- **[CODEBASE_OVERVIEW.md](CODEBASE_OVERVIEW.md)** - Architecture and patterns
+- **[AGENT_IMPROVEMENTS_SUMMARY.md](AGENT_IMPROVEMENTS_SUMMARY.md)** - Summary of agent improvements
+
+See [LLM_AGENT_README.md](LLM_AGENT_README.md) for how to use these resources when making code changes.
+
 ## Support
 
 For issues, questions, or suggestions, please [open an issue](https://github.com/yourusername/RandySDRDecoder/issues) on GitHub.

@@ -127,10 +127,18 @@ public static class FourFskDemodulator
             if ((i + 1) % 4 == 0)
             {
                 int byteIdx = i / 4;
-                int shiftOffset = (3 - (byteIdx % 4)) * 2;
-                if (shiftOffset >= 0 && shiftOffset <= 6)
+                // Each byte is composed of 4 dibits (2 bits each), packed in order
+                int byteOffset = byteIdx % 64; // 64 bytes per 256-byte buffer cycle
+                int currentByte = state.PayloadBuffer[state.PayloadWriteIdx + byteOffset];
+                
+                // Clear the 2-bit position and insert new dibit
+                int clearMask = ~(0x03 << ((3 - (byteIdx % 4)) * 2));
+                int newByte = (currentByte & clearMask) | (normalDibit << ((3 - (byteIdx % 4)) * 2));
+                state.PayloadBuffer[state.PayloadWriteIdx + byteOffset] = (byte)newByte;
+                
+                // Move write index forward every 64 symbols (16 bytes)
+                if ((i + 1) % 256 == 0)
                 {
-                    state.PayloadBuffer[state.PayloadWriteIdx] = (byte)((state.PayloadBuffer[state.PayloadWriteIdx] & ~(0x3 << shiftOffset)) | ((normalDibit << shiftOffset) & 0xFC));
                     state.PayloadWriteIdx = (state.PayloadWriteIdx + 1) % 256;
                 }
             }

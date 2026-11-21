@@ -70,9 +70,9 @@ public static class MorseDecoder
         if (dotUnit <= 0)
             return string.Empty;
 
-        int currentUnit = 0;
         StringBuilder currentChar = new StringBuilder();
         bool inChar = false;
+        int gapSinceLastSymbol = 0;
 
         foreach (var run in runs)
         {
@@ -81,17 +81,20 @@ public static class MorseDecoder
 
             if (run.IsOn)
             {
+                // Start or continue a symbol (dot=1 unit, dash=2+ units)
                 string symbol = units >= 2 ? "2" : "1";
                 currentChar.Append(symbol);
                 inChar = true;
-                currentUnit = 0;
+                gapSinceLastSymbol = 0;
             }
             else
             {
+                // Off period - could be intra-character gap or inter-character gap
                 if (inChar && currentChar.Length > 0)
                 {
                     if (units >= 7)
                     {
+                        // Inter-character gap: output the complete character
                         if (CompleteTable.TryGetValue(currentChar.ToString(), out string? ch))
                             sb.Append(ch ?? "?");
                         else
@@ -99,29 +102,28 @@ public static class MorseDecoder
                         sb.Append(' ');
                         currentChar.Clear();
                         inChar = false;
+                        gapSinceLastSymbol = 0;
                     }
                     else if (units >= 3)
                     {
-                        if (CompleteTable.TryGetValue(currentChar.ToString(), out string? ch))
-                            sb.Append(ch ?? "?");
-                        else
-                            sb.Append('?');
-                        currentChar.Clear();
-                        inChar = false;
-                        currentUnit = 0;
+                        // Intra-character gap: continue building the character
+                        gapSinceLastSymbol += units;
                     }
                     else
                     {
-                        currentUnit += units;
+                        // Short gap within a symbol, just accumulate
+                        gapSinceLastSymbol += units;
                     }
                 }
                 else
                 {
-                    currentUnit += units;
+                    // Not in a character yet, accumulate gap time
+                    gapSinceLastSymbol += units;
                 }
             }
         }
 
+        // Flush any remaining character at end of block
         if (inChar && currentChar.Length > 0)
         {
             if (CompleteTable.TryGetValue(currentChar.ToString(), out string? ch))

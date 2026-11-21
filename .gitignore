@@ -1,0 +1,46 @@
+# Build outputs
+bin/
+obj/
+**/bin/
+**/obj/
+
+# Visual Studio
+.vs/
+*.user
+*.suo
+*.userosscache
+*.sln.docstates
+
+# Rider
+.idea/
+*.iml
+
+# OS generated files
+.DS_Store
+Thumbs.db
+ehthumbs.db
+Desktop.ini
+
+# Logs and temp files
+*.log
+*.tmp
+*.temp
+*.cache
+
+# Recording files (generated during runtime)
+Recordings/*.wav
+
+# Test signals (can be regenerated)
+TestSignals/*.wav
+
+# Settings (user-specific)
+settings.json
+
+# NuGet packages
+.nuget/
+packages/
+*.nupkg
+
+# Build artifacts
+**/[Bb]in/**
+**/[Oo]bj/**

@@ -15,3 +15,4 @@ C:\Users\nondem\.copilot\session-state\ffe3fc61-559f-476c-ae20-3b7d35090a36\file
 C:\Users\nondem\.copilot\session-state\ffe3fc61-559f-476c-ae20-3b7d35090a36\files\workbench-final\SignalClassifier.Core.deps.json
 C:\Users\nondem\.copilot\session-state\ffe3fc61-559f-476c-ae20-3b7d35090a36\files\workbench-final\SignalClassifier.Core.dll
 C:\Users\nondem\.copilot\session-state\ffe3fc61-559f-476c-ae20-3b7d35090a36\files\workbench-final\SignalClassifier.Core.pdb
+D:\00codeLab\RandySDRDecoder\SignalClassifier.Core\obj\Release\net10.0\SignalClassifier.Core.sourcelink.json

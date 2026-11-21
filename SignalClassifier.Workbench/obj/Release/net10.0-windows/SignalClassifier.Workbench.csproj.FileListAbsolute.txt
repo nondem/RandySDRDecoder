@@ -33,3 +33,4 @@ C:\Users\nondem\.copilot\session-state\ffe3fc61-559f-476c-ae20-3b7d35090a36\file
 C:\Users\nondem\.copilot\session-state\ffe3fc61-559f-476c-ae20-3b7d35090a36\files\workbench-final\SignalClassifier.Workbench.runtimeconfig.json
 C:\Users\nondem\.copilot\session-state\ffe3fc61-559f-476c-ae20-3b7d35090a36\files\workbench-final\SignalClassifier.Workbench.dll
 C:\Users\nondem\.copilot\session-state\ffe3fc61-559f-476c-ae20-3b7d35090a36\files\workbench-final\SignalClassifier.Workbench.pdb
+D:\00codeLab\RandySDRDecoder\SignalClassifier.Workbench\obj\Release\net10.0-windows\SignalClassifier.Workbench.sourcelink.json

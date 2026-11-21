@@ -1,0 +1,66 @@
+{
+  "name": "RandySDRDecoder Agent Tools",
+  "description": "Agent-friendly tooling and configurations for RandySDRDecoder",
+  "version": "1.0.0",
+  "tools": {
+    "build_project": {
+      "description": "Build the SignalClassifier.Workbench project in Release mode",
+      "command": "dotnet build SignalClassifier.Workbench\\SignalClassifier.Workbench.csproj -c Release"
+    },
+    "run_tests": {
+      "description": "Run all unit tests in the solution",
+      "command": "dotnet test"
+    },
+    "check_errors": {
+      "description": "Check for compilation errors and warnings",
+      "tool": "problems"
+    },
+    "view_file": {
+      "description": "View a file in the codebase",
+      "tool": "view",
+      "parameters": ["path"]
+    },
+    "search_code": {
+      "description": "Search for code patterns using ripgrep",
+      "tool": "grep",
+      "parameters": ["pattern", "paths", "output_mode"]
+    },
+    "semantic_search": {
+      "description": "Semantic search across the codebase",
+      "tool": "semantic_search",
+      "parameters": ["query"]
+    }
+  },
+  "common_tasks": {
+    "fix_bug": [
+      "1. Use grep or semantic_search to locate relevant code",
+      "2. Read the file using view tool",
+      "3. Make surgical changes with edit tool",
+      "4. Run dotnet build to verify compilation",
+      "5. Check for errors with problems tool"
+    ],
+    "add_feature": [
+      "1. Understand existing patterns in similar code",
+      "2. Create new files or modify existing ones",
+      "3. Update documentation if needed",
+      "4. Build and test the changes"
+    ],
+    "debug_issue": [
+      "1. Check error messages and logs",
+      "2. Use grep to find related code",
+      "3. Add diagnostic logging if helpful",
+      "4. Rebuild and test"
+    ]
+  },
+  "code_patterns": {
+    "protocol_detector": "All protocol detectors implement IProtocolDetector interface with Name, Category, Reset(), ObserveBitStream(), and Evaluate() methods",
+    "dsp_algorithm": "DSP algorithms are static classes in SignalClassifier.Core.DSP namespace",
+    "ui_update": "Always use Invoke/BeginInvoke for UI thread updates from background threads"
+  },
+  "important_notes": [
+    "Signal processing algorithms require careful testing after changes",
+    "UI code must respect threading model (UI thread vs background)",
+    "Nullable reference warnings should be addressed to prevent crashes",
+    "Generated files (test signals, recordings) should not be committed"
+  ]
+}

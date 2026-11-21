@@ -42,8 +42,6 @@ public partial class MainForm : Form
     private CancellationTokenSource? _analysisCts;
     
     // Signal meter state
-    private readonly float[] _signalBuffer = new float[4096]; // Ring buffer for signal level calculation
-    private int _signalBufferIndex = 0;
     private DateTime _lastSignalUpdate = DateTime.MinValue;
     private System.Windows.Forms.Timer? _signalMeterTimer;
     
@@ -54,6 +52,8 @@ public partial class MainForm : Form
 
     // UI Controls - Top Control Bar
     private RadioButton? _rbLiveMode;
+    
+    // Removed unused fields: _statusDashboardPanel, _signalBufferIndex
     private RadioButton? _rbFileMode;
     private ComboBox? _cmbDevices;
     private Button? _btnRefreshDevices;
@@ -87,7 +87,6 @@ public partial class MainForm : Form
     private Label? _lblMorseText;
     private Label? _lblCaptureDebug;
     private TextBox? _lblScanResults;
-    private TableLayoutPanel? _statusDashboardPanel;
     private Label[]? _telemetryValues;
     private SignalMeterControl? _signalMeter;
     
@@ -157,15 +156,12 @@ public partial class MainForm : Form
             Log($"[DEBUG] Signal Meter: {_signalMeter.CurrentLevel}% (time since last packet: {timeSinceLast:F0}ms, isListening: {_isListening})");
             
             // Update debug label with detailed stats
-            if (_lblCaptureDebug != null)
+            _lblCaptureDebug?.Invoke(() => 
             {
-                _lblCaptureDebug.Invoke(() => 
-                {
-                    var elapsed = (now - _captureStartTime).TotalSeconds;
-                    var captureRate = _totalSamplesCaptured > 0 ? (_totalSamplesCaptured / elapsed).ToString("F0") : "N/A";
-                    _lblCaptureDebug.Text = $"CAPTURE DEBUG: Events={_dataAvailableCount}, Samples={_totalSamplesCaptured}, Rate={captureRate}/s, Signal={_signalMeter.CurrentLevel}%";
-                });
-            }
+                var elapsed = (now - _captureStartTime).TotalSeconds;
+                var captureRate = _totalSamplesCaptured > 0 ? (_totalSamplesCaptured / elapsed).ToString("F0") : "N/A";
+                _lblCaptureDebug.Text = $"CAPTURE DEBUG: Events={_dataAvailableCount}, Samples={_totalSamplesCaptured}, Rate={captureRate}/s, Signal={_signalMeter.CurrentLevel}%";
+            });
             
             // If signal meter shows 0% for extended period, warn user about potential playback issue
             if (_signalMeter.CurrentLevel == 0 && timeSinceLast > 2000)
@@ -183,9 +179,13 @@ public partial class MainForm : Form
                 {
                     var enumerator = new MMDeviceEnumerator();
                     var devices = enumerator.EnumerateAudioEndPoints(DataFlow.Render, DeviceState.Active);
-                    var device = devices.ElementAt(_cmbDevices!.SelectedIndex);
-                    bool isMuted = device.AudioEndpointVolume.Mute;
-                    Log($"   Device Muted Status: {isMuted}");
+                    var selectedIndex = _cmbDevices?.SelectedIndex ?? -1;
+                    if (selectedIndex >= 0 && selectedIndex < devices.Count)
+                    {
+                        var device = devices.ElementAt(selectedIndex);
+                        bool isMuted = device.AudioEndpointVolume.Mute;
+                        Log($"   Device Muted Status: {isMuted}");
+                    }
                 }
                 catch (Exception ex)
                 {
@@ -398,13 +398,13 @@ public partial class MainForm : Form
                 catch (Exception ex)
                 {
                     MessageBox.Show($"Error updating UI: {ex.Message}\n\nType: {ex.GetType().Name}", "UI Update Error", MessageBoxButtons.OK, MessageBoxIcon.Error);
-                    _btnScanSources.Enabled = true;
+                    _btnScanSources?.Invoke(() => { _btnScanSources.Enabled = true; });
                 }
             }
             else
             {
                 MessageBox.Show("Scan results TextBox not found!", "Error", MessageBoxButtons.OK, MessageBoxIcon.Error);
-                _btnScanSources.Enabled = true;
+                _btnScanSources?.Invoke(() => { _btnScanSources.Enabled = true; });
             }
             
             Log("═══════════════════════════════════════════════════════════");
@@ -847,6 +847,9 @@ public partial class MainForm : Form
                     {
                         Log($"⚠️  Recording error: {recEx.Message}");
                         _isRecording = false;
+                            _recordingWriter?.Close();
+                            _recordingWriter?.Dispose();
+                            _recordingWriter = null;
                     }
                 }
             };

@@ -1,0 +1,46 @@
+{
+  "agentName": "RandySDRDecoder Agent",
+  "version": "1.0.0",
+  "description": "Configuration for LLM agents working with RandySDRDecoder",
+  "capabilities": {
+    "buildSystem": "dotnet",
+    "testFramework": "xUnit/NUnit (if available)",
+    "language": "C# .NET 10.0",
+    "uiFramework": "Windows Forms"
+  },
+  "entryPoints": {
+    "mainProject": "SignalClassifier.Workbench\\SignalClassifier.Workbench.csproj",
+    "coreLibrary": "SignalClassifier.Core\\SignalClassifier.Core.csproj",
+    "solutionFile": "DigitalSignalClassifier.sln"
+  },
+  "quickCommands": {
+    "build": "dotnet build SignalClassifier.Workbench\\SignalClassifier.Workbench.csproj -c Release",
+    "run": "dotnet run --project SignalClassifier.Workbench\\SignalClassifier.Workbench.csproj -c Release",
+    "test": "dotnet test",
+    "checkErrors": "problems"
+  },
+  "documentationFiles": [
+    "README.md",
+    "AGENT_WORKFLOW.md",
+    "AGENT_QUICKSTART.md",
+    "CODEBASE_OVERVIEW.md"
+  ],
+  "importantDirectories": {
+    "core": "SignalClassifier.Core/",
+    "dsp": "SignalClassifier.Core/DSP/",
+    "protocols": "SignalClassifier.Core/Protocols/",
+    "ui": "SignalClassifier.Workbench/",
+    "controls": "SignalClassifier.Workbench/Controls/"
+  },
+  "patterns": {
+    "protocolDetector": "Implement IProtocolDetector interface",
+    "dspAlgorithm": "Static class in DSP namespace",
+    "uiUpdate": "Use Invoke/BeginInvoke for thread safety"
+  },
+  "warnings": [
+    "Signal processing algorithms require careful testing",
+    "Respect UI threading model",
+    "Address nullable reference warnings",
+    "Don't commit generated files"
+  ]
+}
