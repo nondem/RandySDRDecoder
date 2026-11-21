@@ -1,0 +1,11 @@
+D:\00codeLab\RandySDRDecoder\SignalClassifier.Core\bin\Debug\net10.0\SignalClassifier.Core.deps.json
+D:\00codeLab\RandySDRDecoder\SignalClassifier.Core\bin\Debug\net10.0\SignalClassifier.Core.dll
+D:\00codeLab\RandySDRDecoder\SignalClassifier.Core\bin\Debug\net10.0\SignalClassifier.Core.pdb
+D:\00codeLab\RandySDRDecoder\SignalClassifier.Core\obj\Debug\net10.0\SignalClassifier.Core.GeneratedMSBuildEditorConfig.editorconfig
+D:\00codeLab\RandySDRDecoder\SignalClassifier.Core\obj\Debug\net10.0\SignalClassifier.Core.AssemblyInfoInputs.cache
+D:\00codeLab\RandySDRDecoder\SignalClassifier.Core\obj\Debug\net10.0\SignalClassifier.Core.AssemblyInfo.cs
+D:\00codeLab\RandySDRDecoder\SignalClassifier.Core\obj\Debug\net10.0\SignalClassifier.Core.csproj.CoreCompileInputs.cache
+D:\00codeLab\RandySDRDecoder\SignalClassifier.Core\obj\Debug\net10.0\SignalClassifier.Core.dll
+D:\00codeLab\RandySDRDecoder\SignalClassifier.Core\obj\Debug\net10.0\refint\SignalClassifier.Core.dll
+D:\00codeLab\RandySDRDecoder\SignalClassifier.Core\obj\Debug\net10.0\SignalClassifier.Core.pdb
+D:\00codeLab\RandySDRDecoder\SignalClassifier.Core\obj\Debug\net10.0\ref\SignalClassifier.Core.dll
