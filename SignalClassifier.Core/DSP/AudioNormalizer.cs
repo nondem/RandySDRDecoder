@@ -1,105 +1,75 @@
 namespace SignalClassifier.Core.DSP;
 
-public static class AudioNormalizer
+public sealed class AudioNormalizer
 {
     private const int TargetSampleRate = 48000;
     private const float AgcAttack = 0.1f;
     private const float AgcDecay = 0.002f;
     private const float DcBlockerCoeff = 0.996f;
     private const float SquelchThreshold = 0.004f;
+    private float _previousInput;
+    private float _previousOutput;
+    private float _runningPeak;
+    private int _inputRate;
+    private int _channels;
+    private StreamingResampler? _resampler;
 
-    private class NormalizationState
+    public void Reset()
     {
-        public float PreviousInput { get; set; }
-        public float PreviousOutput { get; set; }
-        public float RunningPeak { get; set; }
+        _previousInput = 0;
+        _previousOutput = 0;
+        _runningPeak = 0;
+        _inputRate = 0;
+        _channels = 0;
+        _resampler = null;
     }
 
-    private static readonly Dictionary<int, NormalizationState> _stateCache = new();
-
-    public static (bool HasSignal, float[] NormalizedSamples) Normalize(
-        ReadOnlySpan<float> interleavedSamples, 
-        int inputSampleRate, 
-        int channels)
+    public (bool HasSignal, float[] NormalizedSamples) Normalize(
+        ReadOnlySpan<float> interleavedSamples, int inputSampleRate, int channels)
     {
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(inputSampleRate);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(channels);
+        if (interleavedSamples.Length % channels != 0)
+            throw new ArgumentException("Audio must contain complete interleaved frames.", nameof(interleavedSamples));
         if (interleavedSamples.Length == 0)
             return (false, Array.Empty<float>());
-
-        // Mono downmix
-        var monoBuffer = new float[interleavedSamples.Length / channels];
-        for (int i = 0; i < monoBuffer.Length; i++)
+        if (_inputRate != inputSampleRate || _channels != channels)
         {
-            float sum = 0f;
-            for (int c = 0; c < channels; c++)
+            Reset();
+            _inputRate = inputSampleRate;
+            _channels = channels;
+            if (inputSampleRate != TargetSampleRate)
+                _resampler = new StreamingResampler(inputSampleRate, TargetSampleRate);
+        }
+
+        var mono = new float[interleavedSamples.Length / channels];
+        for (var i = 0; i < mono.Length; i++)
+        {
+            double sum = 0;
+            for (var c = 0; c < channels; c++)
             {
-                sum += interleavedSamples[i * channels + c];
+                var sample = interleavedSamples[i * channels + c];
+                if (!float.IsFinite(sample))
+                    throw new ArgumentException("Audio contains a non-finite sample.", nameof(interleavedSamples));
+                sum += sample;
             }
-            monoBuffer[i] = sum / channels;
+            mono[i] = (float)(sum / channels);
         }
-
-        // Resample if needed
-        float[] resampled;
-        if (inputSampleRate != TargetSampleRate)
+        var resampled = _resampler?.Process(mono) ?? mono;
+        double rmsSum = 0;
+        for (var i = 0; i < resampled.Length; i++)
         {
-            resampled = LinearResample(monoBuffer, inputSampleRate, TargetSampleRate);
+            var x = resampled[i];
+            var dcOutput = x - _previousInput + DcBlockerCoeff * _previousOutput;
+            _previousInput = x;
+            _previousOutput = dcOutput;
+            var coefficient = Math.Abs(dcOutput) > _runningPeak ? AgcAttack : AgcDecay;
+            _runningPeak = coefficient * Math.Abs(dcOutput) + (1 - coefficient) * _runningPeak;
+            rmsSum += dcOutput * dcOutput;
+            resampled[i] = dcOutput / (_runningPeak > 1e-6f ? _runningPeak : 1f);
         }
-        else
-        {
-            resampled = monoBuffer;
-        }
-
-        // DC blocker and AGC
-        var stateKey = inputSampleRate * 1000 + channels;
-        if (!_stateCache.ContainsKey(stateKey))
-            _stateCache[stateKey] = new NormalizationState();
-
-        var state = _stateCache[stateKey];
-        var outputBuffer = new float[resampled.Length];
-        float rmsSum = 0f;
-
-        for (int i = 0; i < resampled.Length; i++)
-        {
-            float x = resampled[i];
-            
-            // DC blocker: y[n] = x[n] - x[n-1] + 0.996 * y[n-1]
-            float dcOutput = x - state.PreviousInput + DcBlockerCoeff * state.PreviousOutput;
-            state.PreviousInput = x;
-            state.PreviousOutput = dcOutput;
-
-            // AGC peak tracker
-            if (Math.Abs(dcOutput) > state.RunningPeak)
-                state.RunningPeak = AgcAttack * Math.Abs(dcOutput) + (1 - AgcAttack) * state.RunningPeak;
-            else
-                state.RunningPeak = AgcDecay * Math.Abs(dcOutput) + (1 - AgcDecay) * state.RunningPeak;
-
-            // Normalize to [-1, 1] range
-            float normalized = dcOutput / (state.RunningPeak > 1e-6f ? state.RunningPeak : 1f);
-            outputBuffer[i] = normalized;
-            rmsSum += normalized * normalized;
-        }
-
-        float rms = (float)Math.Sqrt(rmsSum / outputBuffer.Length);
-        bool hasSignal = rms >= SquelchThreshold;
-
-        return (hasSignal, outputBuffer);
-    }
-
-    private static float[] LinearResample(ReadOnlySpan<float> input, int inputRate, int outputRate)
-    {
-        double ratio = (double)inputRate / outputRate;
-        int outputLength = (int)Math.Ceiling(input.Length / ratio);
-        var output = new float[outputLength];
-
-        for (int i = 0; i < outputLength; i++)
-        {
-            double inputPos = i * ratio;
-            int idx0 = (int)inputPos;
-            int idx1 = Math.Min(idx0 + 1, input.Length - 1);
-            double frac = inputPos - idx0;
-
-            output[i] = (float)((1 - frac) * input[idx0] + frac * input[idx1]);
-        }
-
-        return output;
+        // Gate on input level, not AGC-amplified noise.
+        var hasSignal = resampled.Length > 0 && Math.Sqrt(rmsSum / resampled.Length) >= SquelchThreshold;
+        return (hasSignal, resampled);
     }
 }

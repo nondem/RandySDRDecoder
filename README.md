@@ -131,6 +131,28 @@ RandySDRDecoder
 4. Click **Stop Recording** to save the file
 5. Playback recorded files using the playback controls
 
+Recordings preserve the capture endpoint's native sample rate, channels, bit depth,
+and PCM/IEEE-float format. Only valid, complete frames from each WASAPI packet are
+written, without gain adjustment, resampling, or timing-based sample removal.
+Recording duration is calculated from captured frames, not elapsed wall-clock time.
+WASAPI loopback may deliver no packets while the endpoint is idle; those intervals
+are not filled with synthetic silence. Capture/analysis errors are reported rather
+than silently discarding packets.
+
+For digital decoding, route the SDR's **unfiltered discriminator/baseband audio**
+to the selected endpoint, preferably at **48 kHz** or higher. Disable voice
+enhancements, noise suppression, de-emphasis, squelch chopping, spatial effects,
+and lossy codecs upstream; avoid clipping and unrelated system sounds. Both stereo
+channels are retained in the recording, but analysis averages them to mono, so use
+matching channels (not stereo I/Q or opposite-polarity signals). Ordinary decoded
+speech does not contain the original DMR/P25/NXDN/YSF symbols.
+
+Live analysis runs on a bounded background queue, independently of UI updates.
+Decoder-only preprocessing uses stream-local DC blocking/AGC and a continuous,
+anti-aliased resampler to 48 kHz (64 taps, 32 input frames of delay when resampling).
+The original WAV is unaffected. A faithful capture is necessary but does not
+certify protocol decoding or recover samples already lost upstream.
+
 ## Technical Details
 
 ### Signal Processing Pipeline
@@ -176,6 +198,19 @@ Access the **Settings** dialog to customize:
 - Review the log output for specific errors
 
 ## Development
+
+### Audio pipeline regression checks
+
+```powershell
+dotnet run --project tools\AudioPipelineChecks\AudioPipelineChecks.csproj --configuration Release
+```
+
+Checks cover byte-identical native WAV payloads under irregular packet timing,
+valid-byte boundaries, stereo frame alignment, PCM/float formats, recording-stop
+races, explicit queue overflow and analysis failures, stream reset, and continuous
+resampling. Resampling checks require alias and 5 kHz reconstruction error below
+-60 dBFS. These are deterministic checks; a new end-to-end recording on the actual
+SDR/audio device is still required to assess upstream quality.
 
 ### Building from Source
 ```bash

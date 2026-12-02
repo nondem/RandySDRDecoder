@@ -19,11 +19,9 @@ public partial class MainForm : Form
     private readonly SignalClassificationEngine _engine;
     private NAudio.Wave.WasapiLoopbackCapture? _capture;
     
-    // Recording capability
-    private WaveFileWriter? _recordingWriter;
+    private CaptureAudioPipeline? _capturePipeline;
     private bool _isRecording = false;
-    private DateTime _recordingStartTime = DateTime.MinValue;
-    private int _totalRecordedSamples = 0;
+    private int _captureFailurePending;
     
     // COM initialization for WASAPI loopback capture (must remain initialized)
     [DllImport("ole32.dll")]
@@ -47,7 +45,7 @@ public partial class MainForm : Form
     
     // Debug counters
     private int _dataAvailableCount = 0;
-    private int _totalSamplesCaptured = 0;
+    private long _totalSamplesCaptured = 0;
     private DateTime _captureStartTime = DateTime.MinValue;
 
     // UI Controls - Top Control Bar
@@ -792,65 +790,71 @@ public partial class MainForm : Form
             _dataAvailableCount = 0;
             _totalSamplesCaptured = 0;
             _captureStartTime = DateTime.UtcNow;
-            
+            _captureFailurePending = 0;
+            _engine.Reset();
+            var capture = _capture;
+            var format = capture.WaveFormat;
+            var lastMeterUpdate = DateTime.MinValue;
+            var pipeline = new CaptureAudioPipeline(format, samples =>
+            {
+                _engine.PushSamples(samples, format.SampleRate, format.Channels);
+                var now = DateTime.UtcNow;
+                if ((now - lastMeterUpdate).TotalMilliseconds >= 100)
+                {
+                    lastMeterUpdate = now;
+                    var level = CalculateRmsFromSamples(samples);
+                    BeginInvoke(() =>
+                    {
+                        if (_capture != capture) return;
+                        UpdateSignalMeter(level);
+                        _lblCaptureDebug!.Text = $"CAPTURE DEBUG: Events={_dataAvailableCount}, Frames={Interlocked.Read(ref _totalSamplesCaptured)}";
+                        _lblCaptureDebug.ForeColor = Color.LimeGreen;
+                    });
+                }
+            });
+            _capturePipeline = pipeline;
+
             // Set up data available handler - fires whenever audio data is received
             // IMPORTANT: Must subscribe BEFORE calling StartRecording()
             _capture!.DataAvailable += (s, e) =>
             {
-                Interlocked.Increment(ref _dataAvailableCount);
-                
-                var bytesPerSample = _capture.WaveFormat.BitsPerSample / 8;
-                var samplesInBuffer = e.Buffer.Length / bytesPerSample;
-                Interlocked.Add(ref _totalSamplesCaptured, samplesInBuffer);
-                
-                // Update the timestamp when audio data arrives
-                var now = DateTime.UtcNow;
-                _lastAudioPacketUtc = now;
-                
-                // Calculate signal level from captured audio data
-                float signalLevel = CalculateSignalLevel(e.Buffer, _capture.WaveFormat);
-                
-                // Update signal meter on UI thread
-                if (_signalMeter != null)
+                if (_capture != capture || Volatile.Read(ref _captureFailurePending) != 0) return;
+                try
                 {
-                    _signalMeter.Invoke(() => 
-                    {
-                        _signalMeter.CurrentLevel = (int)(signalLevel * 100);
-                    });
+                    pipeline.PushPacket(e.Buffer, e.BytesRecorded);
+                    Interlocked.Increment(ref _dataAvailableCount);
+                    Interlocked.Add(ref _totalSamplesCaptured, e.BytesRecorded / format.BlockAlign);
+                    if (e.BytesRecorded > 0)
+                        _lastAudioPacketUtc = DateTime.UtcNow;
                 }
-                
-                // Log first few events and then periodically
-                if (_dataAvailableCount <= 5 || _dataAvailableCount % 100 == 0)
+                catch (Exception ex)
                 {
-                    Log($"[DATA] DataAvailable #{_dataAvailableCount} at {now:HH:mm:ss.fff}, samples: {samplesInBuffer}, total: {_totalSamplesCaptured}, signal: {(signalLevel * 100):F0}%");
-                }
-                
-                // Update debug label on UI thread
-                if (_lblCaptureDebug != null)
-                {
-                    _lblCaptureDebug.Invoke(() => 
+                    if (Interlocked.Exchange(ref _captureFailurePending, 1) == 0)
                     {
-                        _lblCaptureDebug.Text = $"CAPTURE DEBUG: Events={_dataAvailableCount}, Samples={_totalSamplesCaptured}";
-                        _lblCaptureDebug.ForeColor = Color.LimeGreen;
-                    });
-                }
-                
-                // Record audio data if recording is enabled
-                if (_isRecording && _recordingWriter != null)
-                {
-                    try
-                    {
-                        _recordingWriter.Write(e.Buffer, 0, e.Buffer.Length);
-                        Interlocked.Add(ref _totalRecordedSamples, samplesInBuffer);
+                        BeginInvoke(() =>
+                        {
+                            if (_capture != capture) return;
+                            Log($"Audio capture failed; recording may be incomplete: {ex.Message}");
+                            StopLiveCapture();
+                            _lblRecordingStatus!.Text = "Capture error - recording incomplete";
+                            _lblRecordingStatus.ForeColor = Color.OrangeRed;
+                        });
                     }
-                    catch (Exception recEx)
+                }
+            };
+            capture.RecordingStopped += (s, e) =>
+            {
+                if (e.Exception != null)
+                {
+                    Interlocked.Exchange(ref _captureFailurePending, 1);
+                    BeginInvoke(() =>
                     {
-                        Log($"⚠️  Recording error: {recEx.Message}");
-                        _isRecording = false;
-                            _recordingWriter?.Close();
-                            _recordingWriter?.Dispose();
-                            _recordingWriter = null;
-                    }
+                        if (_capture != capture) return;
+                        Log($"Audio device stopped unexpectedly: {e.Exception.Message}");
+                        StopLiveCapture();
+                        _lblRecordingStatus!.Text = "Device error - recording incomplete";
+                        _lblRecordingStatus.ForeColor = Color.OrangeRed;
+                    });
                 }
             };
 
@@ -932,16 +936,47 @@ public partial class MainForm : Form
         {
             Log($"Error starting live capture: {ex.Message}");
             Log($"Stack trace: {ex.StackTrace}");
+            StopLiveCapture();
         }
     }
 
     private void StopLiveCapture()
     {
-        if (_capture != null)
+        var capture = _capture;
+        try
         {
-            _capture!.StopRecording();
-            _capture!.Dispose();
+            capture?.StopRecording();
+        }
+        catch (Exception ex)
+        {
+            Interlocked.Exchange(ref _captureFailurePending, 1);
+            Log($"Error stopping audio device: {ex.Message}");
+        }
+        finally
+        {
+            try
+            {
+                capture?.Dispose();
+            }
+            catch (Exception ex)
+            {
+                Interlocked.Exchange(ref _captureFailurePending, 1);
+                Log($"Error disposing audio device: {ex.Message}");
+            }
             _capture = null;
+        }
+        StopRecording();
+        var pipeline = _capturePipeline;
+        _capturePipeline = null;
+        try
+        {
+            pipeline?.Dispose();
+        }
+        catch (Exception ex)
+        {
+            Log($"Audio analysis failed: {ex.Message}");
+            _lblRecordingStatus!.Text = "Audio analysis error";
+            _lblRecordingStatus.ForeColor = Color.OrangeRed;
         }
 
         // NOTE: COM is NOT unitialized here - it remains initialized for the app lifetime
@@ -963,8 +998,6 @@ public partial class MainForm : Form
 
         Log("Stopped live capture");
         
-        // Stop recording if it was active
-        StopRecording();
     }
 
     /// <summary>
@@ -972,6 +1005,12 @@ public partial class MainForm : Form
     /// </summary>
     private void StartRecording()
     {
+        if (_isRecording) return;
+        if (_capturePipeline == null || !_isListening)
+        {
+            Log("Cannot record without active live capture.");
+            return;
+        }
         try
         {
             // Generate filename with timestamp
@@ -983,18 +1022,13 @@ public partial class MainForm : Form
             var recordingsDir = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "Recordings");
             Directory.CreateDirectory(recordingsDir);
             
-            // Initialize recording state
-            _isRecording = true;
-            _recordingStartTime = DateTime.UtcNow;
-            _totalRecordedSamples = 0;
-            
-            // Create WAV file writer with the same format as capture
             if (_capture != null)
             {
-                _recordingWriter = new WaveFileWriter(filePath, _capture.WaveFormat);
+                _capturePipeline.StartRecording(filePath);
+                _isRecording = true;
                 _lastRecordedFilePath = filePath;
                 Log($"🎤 Started recording to: {filePath}");
-                Log($"   Format: {_capture.WaveFormat}");
+                Log($"   Native format (no gain, resampling or conversion): {_capture.WaveFormat}");
                 
                 // Update UI
                 if (_btnStartRecord != null) _btnStartRecord.Enabled = false;
@@ -1031,16 +1065,8 @@ public partial class MainForm : Form
         {
             _isRecording = false;
             
-            // Close the WAV file writer
-            if (_recordingWriter != null)
-            {
-                var duration = (DateTime.UtcNow - _recordingStartTime).TotalSeconds;
-                Log($"🎬 Recording stopped: {_totalRecordedSamples} samples recorded ({duration:F1} seconds)");
-                
-                _recordingWriter.Close();
-                _recordingWriter.Dispose();
-                _recordingWriter = null;
-            }
+            var recording = _capturePipeline!.StopRecording();
+            Log($"🎬 Recording stopped: {recording.Frames} frames recorded ({recording.Seconds:F3} seconds of audio)");
             
             // Update UI
             if (_btnStartRecord != null) _btnStartRecord.Enabled = true;
@@ -1052,11 +1078,17 @@ public partial class MainForm : Form
             }
             
             // Show success message
-            Log("✅ Recording saved successfully!");
+            Log(Volatile.Read(ref _captureFailurePending) == 0
+                ? "✅ Recording saved successfully!"
+                : "Recording finalized, but capture failed; file may be incomplete.");
         }
         catch (Exception ex)
         {
             Log($"❌ Error stopping recording: {ex.Message}");
+            _btnStartRecord!.Enabled = true;
+            _btnStopRecord!.Enabled = false;
+            _lblRecordingStatus!.Text = "Recording save error";
+            _lblRecordingStatus.ForeColor = Color.OrangeRed;
         }
     }
 
@@ -1099,31 +1131,38 @@ public partial class MainForm : Form
             return;
         }
 
+        // Stop any live capture if running
+        if (_isListening)
+        {
+            StopLiveCapture();
+        }
+
+        // Stop current playback if ongoing
+        StopAudioPlayback();
+
         try
         {
-            // Stop live capture if running
-            if (_isListening)
-            {
-                StopLiveCapture();
-            }
-
-            // Play back the recorded file
-            var reader = new AudioFileReader(_lastRecordedFilePath);
+            // Load and play the recorded file
+            _audioReader = new AudioFileReader(_lastRecordedFilePath);
+            _waveOut = new WaveOutEvent();
             
-            Log($"▶ Playing back: {_lastRecordedFilePath}");
-            Log($"   Duration: {(reader.TotalTime / TimeSpan.FromSeconds(1)):F1}s, Format: {reader.WaveFormat}");
+            Log($"▶ Playing: {_lastRecordedFilePath} ({(new FileInfo(_lastRecordedFilePath).Length / 1024):.1f} KB)");
+            Log($"   Duration: {(new TimeSpan(_audioReader.TotalTime.Ticks) / TimeSpan.FromSeconds(1)):F1}s @ {(_audioReader.WaveFormat.SampleRate)}Hz, {_audioReader.WaveFormat.Channels}-ch");
             
-            // Use WaveOut to play the file
-            using var waveOut = new WaveOutEvent();
-            waveOut.PlaybackStopped += (s, args) => 
+            // Set up playback completion handler
+            _waveOut.PlaybackStopped += (s, args) =>
             {
                 Log("Playback complete");
                 _lblRecordingStatus.Text = "Not Recording";
                 _lblRecordingStatus.ForeColor = Color.WhiteSmoke;
+                _btnPlayWav!.Text = "Play / Stop Audio";
+                _audioReader?.Dispose();
+                _audioReader = null;
             };
             
-            waveOut.Init(reader);
-            waveOut.Play();
+            // Initialize and play
+            _waveOut.Init(_audioReader);
+            _waveOut.Play();
             
             // Update status
             _lblRecordingStatus.Text = "▶ Playing...";
@@ -1132,6 +1171,7 @@ public partial class MainForm : Form
         catch (Exception ex)
         {
             Log($"❌ Error playing recording: {ex.Message}");
+            Log(ex.StackTrace ?? "");
         }
     }
 
@@ -1152,58 +1192,6 @@ public partial class MainForm : Form
                 _signalMeter.Invoke(() => _signalMeter.CurrentLevel = 0);
             }
         }
-    }
-
-    /// <summary>
-    /// Calculates the signal level from audio buffer (returns 0.0 to 1.0).
-    /// Uses RMS (Root Mean Square) calculation for accurate level detection.
-    /// </summary>
-    private float CalculateSignalLevel(byte[] buffer, WaveFormat waveFormat)
-    {
-        if (buffer == null || buffer.Length == 0) return 0f;
-        
-        var bytesPerSample = waveFormat.BitsPerSample / 8;
-        var numSamples = buffer.Length / bytesPerSample;
-        
-        if (numSamples == 0) return 0f;
-        
-        // Calculate RMS (Root Mean Square) - standard way to measure audio level
-        double sumSquares = 0;
-        
-        for (int i = 0; i < buffer.Length; i += bytesPerSample)
-        {
-            double sample;
-            
-            // Handle different bit depths
-            if (bytesPerSample == 2) // 16-bit
-            {
-                short value = BitConverter.ToInt16(buffer, i);
-                sample = value / 32768.0; // Normalize to -1.0 to 1.0
-            }
-            else if (bytesPerSample == 3) // 24-bit
-            {
-                int value = (buffer[i + 2] << 16) | (buffer[i + 1] << 8) | buffer[i];
-                if (value >= 0x800000) value -= 0x1000000; // Sign extend
-                sample = value / 8388608.0; // Normalize to -1.0 to 1.0
-            }
-            else if (bytesPerSample == 4) // 32-bit
-            {
-                int value = BitConverter.ToInt32(buffer, i);
-                sample = value / 2147483648.0; // Normalize to -1.0 to 1.0
-            }
-            else
-            {
-                // Fallback for unknown format
-                sample = buffer[i] / 128.0;
-            }
-            
-            sumSquares += sample * sample;
-        }
-        
-        double rms = Math.Sqrt(sumSquares / numSamples);
-        
-        // Convert RMS to percentage (0.0 to 1.0)
-        return (float)rms;
     }
 
     /// <summary>
@@ -1277,22 +1265,20 @@ public partial class MainForm : Form
     {
         using var reader = new AudioFileReader(wavPath);
         Log($"WAV format: {reader.WaveFormat.SampleRate} Hz, {reader.WaveFormat.Channels} channels");
+        _engine.Reset();
 
-        var buffer = new float[reader.WaveFormat.SampleRate / 20]; // 50ms chunks
+        var buffer = new float[Math.Max(1, reader.WaveFormat.SampleRate / 20) * reader.WaveFormat.Channels];
 
         while (token.IsCancellationRequested == false)
         {
-            int bytesRead = reader.Read(buffer, 0, buffer.Length);
-            if (bytesRead == 0) break;
+            int samplesRead = reader.Read(buffer, 0, buffer.Length);
+            if (samplesRead == 0) break;
 
-            _engine.PushSamples(buffer.AsSpan(0, bytesRead), reader.WaveFormat.SampleRate, reader.WaveFormat.Channels);
+            _engine.PushSamples(buffer.AsSpan(0, samplesRead), reader.WaveFormat.SampleRate, reader.WaveFormat.Channels);
 
             // Update signal meter with audio level using RMS
-            float rmsLevel = CalculateRmsFromSamples(buffer.AsSpan(0, bytesRead));
-            UpdateSignalMeter(rmsLevel);
-
-            // Allow UI to update
-            Application.DoEvents();
+            float rmsLevel = CalculateRmsFromSamples(buffer.AsSpan(0, samplesRead));
+            BeginInvoke(() => UpdateSignalMeter(rmsLevel));
         }
     }
 
@@ -1314,28 +1300,6 @@ public partial class MainForm : Form
         // Normalize: typical audio RMS is around 0.1-0.3 for normal levels
         // Scale to 0-1 range with some smoothing
         return (float)Math.Min(1.0, rms * 3.0);
-    }
-
-    /// <summary>
-    /// Calculates the RMS (Root Mean Square) level from a byte buffer.
-    /// Returns value between 0.0 and 1.0.
-    /// </summary>
-    private float CalculateRmsLevel(byte[] buffer, int offset, int length)
-    {
-        if (buffer == null || length <= 0) return 0f;
-
-        double sumSquares = 0;
-        int count = Math.Min(length / sizeof(float), buffer.Length - offset);
-        
-        for (int i = 0; i < count; i++)
-        {
-            // Convert byte to float (-1.0 to 1.0 range)
-            float sample = BitConverter.ToSingle(buffer, offset + i * sizeof(float));
-            sumSquares += sample * sample;
-        }
-
-        double rms = Math.Sqrt(sumSquares / count);
-        return (float)rms;
     }
 
     private void BtnPlayWav_Click(object? sender, EventArgs e)
@@ -1543,6 +1507,7 @@ public partial class MainForm : Form
 
     protected override void OnFormClosing(FormClosingEventArgs e)
     {
+        _analysisCts?.Cancel();
         StopLiveCapture();
         StopAudioPlayback();
         _engine.Dispose();

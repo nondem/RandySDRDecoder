@@ -245,46 +245,12 @@ public partial class MainForm
 
     private void MainForm_FormClosing(object? sender, FormClosingEventArgs e)
     {
-        // Stop live capture and dispose resources to prevent freeze on close
-        if (_capture != null)
-        {
-            try
-            {
-                _capture.StopRecording();
-                _capture.Dispose();
-                _capture = null;
-            }
-            catch { /* Ignore disposal errors during close */ }
-        }
-
-        // Stop recording if active
-        if (_recordingWriter != null)
-        {
-            try
-            {
-                _recordingWriter.Dispose();
-                _recordingWriter = null;
-            }
-            catch { /* Ignore disposal errors during close */ }
-        }
-
         // Cancel any ongoing analysis
         _analysisCts?.Cancel();
 
         // Stop timers
         _silenceWatchdogTimer?.Stop();
         _signalMeterTimer?.Stop();
-
-        // Dispose audio reader if playing
-        if (_audioReader != null)
-        {
-            try
-            {
-                _audioReader.Dispose();
-                _audioReader = null;
-            }
-            catch { /* Ignore disposal errors during close */ }
-        }
 
         // Dispose tooltip
         _toolTip?.Dispose();

@@ -9,6 +9,7 @@ public sealed class SignalClassificationEngine : IDisposable
     private readonly List<IProtocolDetector> _detectors = new();
     private readonly List<MorseDetector> _morseDetectors = new();
     private readonly object _syncObject = new();
+    private readonly AudioNormalizer _normalizer = new();
 
     private bool _isDisposed;
     private DateTime _lastEvaluationTime;
@@ -48,7 +49,7 @@ public sealed class SignalClassificationEngine : IDisposable
         lock (_syncObject)
         {
             // Normalize audio to 48 kHz mono
-            var (hasSignal, normalizedSamples) = DSP.AudioNormalizer.Normalize(samples, sampleRate, channels);
+            var (hasSignal, normalizedSamples) = _normalizer.Normalize(samples, sampleRate, channels);
 
             if (!hasSignal)
                 return;
@@ -148,6 +149,8 @@ public sealed class SignalClassificationEngine : IDisposable
     {
         lock (_syncObject)
         {
+            _normalizer.Reset();
+            _lastEvaluationTime = DateTime.MinValue;
             foreach (var detector in _detectors)
             {
                 detector.Reset();
