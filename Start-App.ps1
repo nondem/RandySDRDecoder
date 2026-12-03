@@ -5,7 +5,7 @@
 $ErrorActionPreference = "Stop"
 
 Write-Host "========================================" -ForegroundColor Cyan
-Write-Host "  Signal Classifier Workbench Launcher" -ForegroundColor Cyan
+Write-Host "  RandySDRDecoder Launcher" -ForegroundColor Cyan
 Write-Host "========================================" -ForegroundColor Cyan
 Write-Host ""
 
@@ -24,6 +24,11 @@ if ($LASTEXITCODE -ne 0) {
     exit 1
 }
 Write-Host "  Found: $dotnetVersion" -ForegroundColor Green
+
+$DecoderPath = Join-Path $AppRoot "tools\dsd-fme\dsd-fme-portable\dsd-fme\dsd-fme.exe"
+if (-not (Test-Path -LiteralPath $DecoderPath)) {
+    Write-Warning "Digital voice decoding requires DSD-FME. Run .\Install-Decoder.ps1 or configure its executable in Settings. Morse works without it."
+}
 
 # Restore NuGet packages
 Write-Host ""
@@ -47,7 +52,7 @@ Write-Host "  Build completed successfully!" -ForegroundColor Green
 
 # Run the application
 Write-Host ""
-Write-Host "Starting Signal Classifier Workbench..." -ForegroundColor Yellow
+Write-Host "Starting RandySDRDecoder..." -ForegroundColor Yellow
 Write-Host "Press Ctrl+C to close the application" -ForegroundColor Gray
 Write-Host ""
 

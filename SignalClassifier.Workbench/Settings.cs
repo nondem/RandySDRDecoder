@@ -40,22 +40,19 @@ public sealed class AppSettings
     // File paths
     public string TestSignalFolder { get; set; } = "TestSignals";
     public string DefaultWavFolder { get; set; } = string.Empty;
+    public string DecoderExecutablePath { get; set; } = string.Empty;
+    public string DecodedOutputFolder { get; set; } = string.Empty;
+    public int MorseWordsPerMinute { get; set; } = 20;
 
     public void Save()
     {
-        try
-        {
-            var options = new JsonSerializerOptions { WriteIndented = true };
-            File.WriteAllText(SettingsPath, JsonSerializer.Serialize(this, options));
-        }
-        catch
-        {
-            // Best-effort persistence; never crash the app over settings
-        }
+        var options = new JsonSerializerOptions { WriteIndented = true };
+        File.WriteAllText(SettingsPath, JsonSerializer.Serialize(this, options));
     }
 
-    public static AppSettings Load()
+    public static AppSettings Load(out string? error)
     {
+        error = null;
         try
         {
             if (File.Exists(SettingsPath))
@@ -66,9 +63,9 @@ public sealed class AppSettings
                     return settings;
             }
         }
-        catch
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
         {
-            // Ignore load errors, return defaults
+            error = $"Settings could not be loaded; defaults are in use: {ex.Message}";
         }
         return new AppSettings();
     }

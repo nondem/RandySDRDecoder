@@ -3,8 +3,22 @@ using NAudio.Wave;
 using SignalClassifier.Core.DSP;
 using SignalClassifier.Core;
 using SignalClassifier.Workbench;
+using System.Net;
+using System.Net.Sockets;
 
-var checks = new (string Name, Action Check)[]
+if (args.Length > 0 && args[0].StartsWith("-f", StringComparison.Ordinal))
+{
+    await RunFakeDecoder(args);
+    return;
+}
+if (args.Length == 2 && args[0] == "--cw-fixture")
+{
+    using var writer = new WaveFileWriter(args[1], WaveFormat.CreateIeeeFloatWaveFormat(48000, 1));
+    var samples = MorseAudio("SOS PW A4.?/@-", 20);
+    writer.WriteSamples(samples, 0, samples.Length);
+    return;
+}
+var checks = new List<(string Name, Action Check)>
 {
     ("Native WAV fidelity and callback jitter", CheckRecording),
     ("PCM and IEEE float decoding", CheckFormats),
@@ -15,14 +29,19 @@ var checks = new (string Name, Action Check)[]
     ("Sustained audio reaches the classification engine", CheckEngineDelivery),
     ("Resampling preserves count and packet-boundary continuity", CheckResampling),
     ("Resampling rejects aliases and preserves in-band tones", CheckResamplingQuality),
-    ("Normalization state resets and silence is not amplified into a signal", CheckNormalization)
+    ("Normalization state resets and silence is not amplified into a signal", CheckNormalization),
+    ("ITU Morse text and timing are independent of packet boundaries", CheckMorse),
+    ("Decoder conversion retains silence, rate and stereo frames", CheckDecoderConversion),
+    ("Backend argument validation and PCM/metadata transport", () => CheckDecoderTransport().GetAwaiter().GetResult())
 };
+if (args.Length == 2 && args[0] == "--backend")
+    checks.Add(("Official DSD-FME protocol-mode startup and EOF (not RF conformance)", () => CheckOfficialBackend(args[1]).GetAwaiter().GetResult()));
 foreach (var (name, check) in checks)
 {
     check();
     Console.WriteLine($"PASS: {name}");
 }
-Console.WriteLine($"All {checks.Length} audio pipeline checks passed.");
+Console.WriteLine($"All {checks.Count} audio pipeline checks passed.");
 
 static void Require(bool condition, string message)
 {
@@ -235,4 +254,203 @@ static void CheckNormalization()
     Require(!new AudioNormalizer().Normalize(Tone(48000, 2000, 4800).Select(v => v * 0.00001f).ToArray(), 48000, 1).HasSignal,
         "AGC converted sub-squelch noise into signal.");
     Expect<ArgumentException>(() => stream.Normalize(new float[3], 48000, 2));
+}
+
+static float[] MorseAudio(string text, int wpm)
+{
+    var alphabet = new Dictionary<char, string>
+    {
+        ['S'] = "...", ['O'] = "---", ['P'] = ".--.", ['W'] = ".--", ['A'] = ".-", ['4'] = "....-",
+        ['.'] = ".-.-.-", ['?'] = "..--..", ['/'] = "-..-.", ['@'] = ".--.-.", ['-'] = "-....-"
+    };
+    var samples = new List<float>();
+    var dot = 57600 / wpm;
+    foreach (var ch in text)
+    {
+        if (ch == ' ') { samples.AddRange(new float[4 * dot]); continue; }
+        var pattern = alphabet[ch];
+        for (var symbol = 0; symbol < pattern.Length; symbol++)
+        {
+            var length = pattern[symbol] == '.' ? dot : 3 * dot;
+            samples.AddRange(Tone(48000, 1000, length).Select(v => v * 0.6f));
+            if (symbol < pattern.Length - 1) samples.AddRange(new float[dot]);
+        }
+        samples.AddRange(new float[3 * dot]);
+    }
+    return samples.ToArray();
+}
+
+static void CheckMorse()
+{
+    const string expected = "SOS PW A4.?/@-";
+    foreach (var speed in new[] { 5, 20, 60 })
+    {
+        var audio = MorseAudio(expected, speed);
+        var state = new MorseDecoderState { WordsPerMinute = speed };
+        var text = "";
+        for (var offset = 0; offset < audio.Length;)
+        {
+            var size = Math.Min(offset % 1201 + 1, audio.Length - offset);
+            text += MorseDecoder.DecodeBlock(audio.AsSpan(offset, size), ref state);
+            offset += size;
+        }
+        text += MorseDecoder.Flush(ref state);
+        Require(text.TrimEnd() == expected, $"Morse decoded incorrectly at {speed} WPM: '{text}'.");
+        var wholeState = new MorseDecoderState { WordsPerMinute = speed };
+        var whole = MorseDecoder.DecodeBlock(audio, ref wholeState) + MorseDecoder.Flush(ref wholeState);
+        Require(whole == text, "CW decoding changes at packet boundaries.");
+        var silent = new MorseDecoderState();
+        Require(MorseDecoder.DecodeBlock(new float[48000], ref silent) == "" && MorseDecoder.Flush(ref silent) == "",
+            "Silence generated Morse text.");
+    }
+    var tail = MorseAudio("P", 20).AsSpan(0, MorseAudio("P", 20).Length - 3 * 2880).ToArray();
+    var tailState = new MorseDecoderState();
+    Require(MorseDecoder.DecodeBlock(tail, ref tailState) == "", "Partial character flushed before a gap or EOF.");
+    Require(MorseDecoder.Flush(ref tailState) == "P", "CW EOF lost the final character.");
+}
+
+static void CheckDecoderConversion()
+{
+    var converter = new DecoderAudioConverter();
+    var source = new float[] { 0.25f, 0.75f, -0.25f, -0.75f, 0, 0 };
+    Require(converter.Convert(source, 48000, 2).SequenceEqual(new float[] { 0.5f, -0.5f, 0 }),
+        "Decoder downmix changed channel order, gain or silence.");
+    var tone = Tone(44100, 3000, 44100);
+    var whole = new DecoderAudioConverter().Convert(tone, 44100, 1);
+    var chunked = new List<float>();
+    var stream = new DecoderAudioConverter();
+    for (var offset = 0; offset < tone.Length; offset += 441)
+        chunked.AddRange(stream.Convert(tone.AsSpan(offset, Math.Min(441, tone.Length - offset)), 44100, 1));
+    Require(whole.SequenceEqual(chunked), "Backend conversion drifted between packets.");
+    Require(stream.Flush().Length > 0, "The resampling tail was not flushed.");
+    Expect<ArgumentException>(() => stream.Convert(new float[3], 48000, 2));
+}
+
+static async Task RunFakeDecoder(string[] arguments)
+{
+    string Option(string name) => arguments[Array.IndexOf(arguments, name) + 1];
+    var mode = arguments[0];
+    var channels = mode is "-ft" or "-fs" or "-f2" ? 2 : 1;
+    var input = Option("-i");
+    if (input.Contains("failure"))
+    {
+        Console.Error.WriteLine("Invalid input fixture.");
+        Environment.ExitCode = 3;
+        return;
+    }
+    if (input.StartsWith("tcp:", StringComparison.Ordinal))
+    {
+        var parts = input.Split(':');
+        using var client = new TcpClient();
+        await client.ConnectAsync(parts[1], int.Parse(parts[2]));
+        var pcm = new byte[1920];
+        await client.GetStream().ReadExactlyAsync(pcm);
+        Require(BinaryPrimitives.ReadInt16LittleEndian(pcm) == 8192, "Live PCM scaling was incorrect.");
+    }
+    else
+    {
+        using var reader = new WaveFileReader(input);
+        Require(reader.WaveFormat.SampleRate == 48000 && reader.WaveFormat.Channels == 1, "Invalid backend WAV contract.");
+    }
+    Console.Write("\u001b[31mColor Code=01 Source=123 Talkgroup=456\u001b[0m\r\n");
+    Console.Error.WriteLine("Frame CRC OK");
+    var target = Option("-o").Split(':');
+    var pcmVoice = new byte[160 * channels * 2];
+    for (var i = 0; i < pcmVoice.Length; i++) pcmVoice[i] = (byte)(i % 251);
+    using var udp = new UdpClient();
+    await udp.SendAsync(pcmVoice, new IPEndPoint(IPAddress.Parse(target[1]), int.Parse(target[2])));
+    if (arguments.Contains("-w"))
+    {
+        using var writer = new WaveFileWriter(Option("-w"), new WaveFormat(8000, 16, channels));
+        writer.Write(pcmVoice, 0, pcmVoice.Length);
+    }
+    await Task.Delay(100);
+}
+
+static async Task CheckDecoderTransport()
+{
+    var arguments = DsdDecoderSession.BuildArguments(DecoderMode.P25Phase2, "input with spaces.wav", "udp:127.0.0.1:12345", false, "BEE00ABC123");
+    Require(arguments.Contains("-f2") && arguments.Contains("-m2") && arguments.Contains("BEE00ABC123") &&
+        arguments.Contains("input with spaces.wav"), "P25 Phase 2 options or path escaping are wrong.");
+    Expect<ArgumentException>(() => DsdDecoderSession.BuildArguments(DecoderMode.P25Phase2, "", "", false, "invalid"));
+    Expect<ArgumentException>(() => DsdDecoderSession.BuildArguments(DecoderMode.Ysf, "", "", true, ""));
+    foreach (var mode in Enum.GetValues<DecoderMode>().Where(m => m != DecoderMode.Morse))
+    {
+        var folder = Path.Combine(Path.GetTempPath(), $"decoder-transport-{Guid.NewGuid():N}");
+        var messages = new List<string>();
+        var voice = new List<byte>();
+        try
+        {
+            var session = new DsdDecoderSession(Environment.ProcessPath!, mode, folder,
+                text => { lock (messages) messages.Add(text); }, pcm => voice.AddRange(pcm), _ => { });
+            try
+            {
+                using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+                await session.StartAsync(null, false, "", timeout.Token);
+                session.WriteAudio(Enumerable.Repeat(0.25f, 960).ToArray());
+                await session.WaitForCompletionAsync(timeout.Token);
+            }
+            finally { await session.DisposeAsync(); }
+            Require(voice.Count == 160 * session.VoiceFormat.BlockAlign, "Decoded UDP voice frame count or channels changed.");
+            Require(messages.Any(m => m == "Color Code=01 Source=123 Talkgroup=456") && messages.Contains("Frame CRC OK"),
+                "Backend metadata was lost or ANSI codes leaked into the display.");
+            using var reader = new WaveFileReader(session.VoicePath);
+            var data = new byte[voice.Count];
+            Require(reader.Read(data, 0, data.Length) == data.Length && data.SequenceEqual(voice),
+                "Saved decoded voice differs from received backend PCM.");
+        }
+        finally { if (Directory.Exists(folder)) Directory.Delete(folder, true); }
+    }
+    var failureFolder = Path.Combine(Path.GetTempPath(), $"decoder-failure-{Guid.NewGuid():N}");
+    try
+    {
+        await using var failed = new DsdDecoderSession(Environment.ProcessPath!, DecoderMode.Dmr, failureFolder, _ => { }, _ => { }, _ => { });
+        await failed.StartAsync("failure.wav", false, "", CancellationToken.None);
+        var threw = false;
+        try { await failed.WaitForCompletionAsync(CancellationToken.None); }
+        catch (IOException) { threw = true; }
+        Require(threw, "Nonzero backend exit was reported as success.");
+    }
+    finally { if (Directory.Exists(failureFolder)) Directory.Delete(failureFolder, true); }
+    var fileFolder = Path.Combine(Path.GetTempPath(), $"decoder-file-{Guid.NewGuid():N}");
+    Directory.CreateDirectory(fileFolder);
+    try
+    {
+        using (var writer = new WaveFileWriter(Path.Combine(fileFolder, "input.wav"), new WaveFormat(48000, 16, 1)))
+            writer.Write(new byte[9600], 0, 9600);
+        var session = new DsdDecoderSession(Environment.ProcessPath!, DecoderMode.Dmr, fileFolder, _ => { }, _ => { }, _ => { });
+        try
+        {
+            await session.StartAsync("input.wav", false, "", CancellationToken.None);
+            await session.WaitForCompletionAsync(CancellationToken.None);
+        }
+        finally { await session.DisposeAsync(); }
+        using var voice = new WaveFileReader(session.VoicePath);
+        Require(voice.Length == 640 && session.VoiceFrames == 160, "Offline voice must come from the backend WAV, not an accelerated UDP preview.");
+    }
+    finally { Directory.Delete(fileFolder, true); }
+}
+
+static async Task CheckOfficialBackend(string executable)
+{
+    foreach (var mode in Enum.GetValues<DecoderMode>().Where(m => m != DecoderMode.Morse))
+    {
+        var folder = Path.Combine(Path.GetTempPath(), $"decoder-official-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(folder);
+        try
+        {
+            using (var wav = new WaveFileWriter(Path.Combine(folder, "input.wav"), new WaveFormat(48000, 16, 1)))
+                wav.Write(new byte[9600], 0, 9600);
+            var messages = new List<string>();
+            await using var session = new DsdDecoderSession(executable, mode, folder,
+                text => { lock (messages) messages.Add(text); }, _ => { }, _ => { });
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            await session.StartAsync("input.wav", false, "", timeout.Token);
+            await session.WaitForCompletionAsync(timeout.Token);
+            Require(messages.Any(m => m.Contains("Decoding", StringComparison.OrdinalIgnoreCase)), "Backend mode was not selected.");
+            Require(session.VoiceFrames == 0, "Silent input unexpectedly decoded voice.");
+            Console.WriteLine($"  Official backend: {DecoderModes.Name(mode)} accepted WAV input and exited normally.");
+        }
+        finally { Directory.Delete(folder, true); }
+    }
 }

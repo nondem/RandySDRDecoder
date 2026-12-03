@@ -35,6 +35,8 @@ TestSignals/*.wav
 
 # Settings (user-specific)
 settings.json
+tools/dsd-fme/
+Decoded/
 
 # NuGet packages
 .nuget/

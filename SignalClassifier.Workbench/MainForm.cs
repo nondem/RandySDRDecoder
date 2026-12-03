@@ -1,1516 +1,567 @@
-using System;
-using System.Collections.Generic;
-using System.Drawing;
-using System.IO;
-using System.Linq;
-using System.Runtime.InteropServices;
-using System.Threading.Tasks;
-using System.Windows.Forms;
+using System.Collections.Concurrent;
+using System.Diagnostics;
 using NAudio.CoreAudioApi;
 using NAudio.Wave;
-using SignalClassifier.Core;
-using SignalClassifier.Core.Models;
+using SignalClassifier.Core.DSP;
 using SignalClassifier.Workbench.Controls;
 
 namespace SignalClassifier.Workbench;
 
 public partial class MainForm : Form
 {
-    private readonly SignalClassificationEngine _engine;
-    private NAudio.Wave.WasapiLoopbackCapture? _capture;
-    
-    private CaptureAudioPipeline? _capturePipeline;
-    private bool _isRecording = false;
-    private int _captureFailurePending;
-    
-    // COM initialization for WASAPI loopback capture (must remain initialized)
-    [DllImport("ole32.dll")]
-    private static extern uint CoInitializeEx(IntPtr pvReserved, uint dwCoInit);
-    
-    private const uint COINIT_MULTITHREADED = 0x0;
-    private const uint S_OK = 0;
-    private const uint S_FALSE = 1;
-    
-    // Track COM initialization state to prevent double-initialization
-    private static bool _comInitialized = false;
-    private AudioFileReader? _audioReader;
-    private System.Windows.Forms.Timer? _silenceWatchdogTimer;
-    private DateTime _lastAudioPacketUtc;
-    private bool _isListening;
-    private CancellationTokenSource? _analysisCts;
-    
-    // Signal meter state
-    private DateTime _lastSignalUpdate = DateTime.MinValue;
-    private System.Windows.Forms.Timer? _signalMeterTimer;
-    
-    // Debug counters
-    private int _dataAvailableCount = 0;
-    private long _totalSamplesCaptured = 0;
-    private DateTime _captureStartTime = DateTime.MinValue;
+    private sealed record AudioDevice(string Id, string Name)
+    {
+        public override string ToString() => Name;
+    }
 
-    // UI Controls - Top Control Bar
-    private RadioButton? _rbLiveMode;
-    
-    // Removed unused fields: _statusDashboardPanel, _signalBufferIndex
-    private RadioButton? _rbFileMode;
-    private ComboBox? _cmbDevices;
-    private Button? _btnRefreshDevices;
-    private Button? _btnToggleListen;
-    private Button? _btnTestPlayback;
-    private Button? _btnSetDefault;
-    private Button? _btnScanSources;
-    private Button? _btnSettings;
-    private TextBox? _txtWavPath;
-    private Button? _btnBrowseWav;
-    private Button? _btnAnalyzeWav;
-    private Button? _btnPlayWav;
-    private Button? _btnGenTestFiles;
-    
-    // Audio playback state
-    private WaveOutEvent? _waveOut;
-    
-    // Recording controls
-    private Button? _btnStartRecord;
-    private Button? _btnStopRecord;
-    private Label? _lblRecordingStatus;
-    private string? _lastRecordedFilePath;
-    private Button? _btnPlayRecorded;
-
-    // App settings
-    private readonly AppSettings _settings = AppSettings.Load();
-
-    // UI Controls - Status Dashboard
-    private Label? _lblPrimaryMode;
-    private Label? _lblEncryptionBanner;
-    private Label? _lblMorseText;
-    private Label? _lblCaptureDebug;
-    private TextBox? _lblScanResults;
-    private Label[]? _telemetryValues;
-    private SignalMeterControl? _signalMeter;
-    
-    // ToolTip for device selection help text
-    private ToolTip? _deviceToolTip;
-
-    // UI Controls - Protocol Scoreboard
-    private ListView? _lstProtocolScores;
-    private RichTextBox? _txtLog;
-
-    // Custom controls
-    private SpectrumAndEyeControl? _spectrumAndEyeControl;
+    private readonly AppSettings _settings;
+    private readonly ConcurrentQueue<string> _messages = new();
+    private readonly ConcurrentQueue<string> _morseText = new();
+    private readonly System.Windows.Forms.Timer _displayTimer = new() { Interval = 100 };
+    private readonly RadioButton _liveMode = new() { Text = "Live SDR audio", AutoSize = true };
+    private readonly RadioButton _fileMode = new() { Text = "WAV recording", AutoSize = true };
+    private readonly ComboBox _sourceDevices = new() { DropDownStyle = ComboBoxStyle.DropDownList, Width = 340 };
+    private readonly ComboBox _outputDevices = new() { DropDownStyle = ComboBoxStyle.DropDownList, Width = 300 };
+    private readonly ComboBox _protocol = new() { DropDownStyle = ComboBoxStyle.DropDownList, Width = 230 };
+    private readonly TextBox _wavPath = new() { ReadOnly = true, Width = 420 };
+    private readonly TextBox _phase2Parameters = new() { Width = 130, MaxLength = 11 };
+    private readonly NumericUpDown _cwSpeed = new() { Minimum = 5, Maximum = 60, Width = 65 };
+    private readonly CheckBox _inverted = new() { Text = "Invert input", AutoSize = true };
+    private readonly CheckBox _monitorVoice = new() { Text = "Play decoded voice", Checked = true, AutoSize = true };
+    private readonly Button _start = new() { Text = "Start decoding", AutoSize = true };
+    private readonly Button _record = new() { Text = "Record source", AutoSize = true, Enabled = false };
+    private readonly Button _openResults = new() { Text = "Open results", AutoSize = true, Enabled = false };
+    private readonly Button _playSource = new() { Text = "Play source", AutoSize = true, Enabled = false };
+    private readonly Button _useRecording = new() { Text = "Use last recording", AutoSize = true, Enabled = false };
+    private readonly Button _settingsButton = new() { Text = "Settings", AutoSize = true };
+    private readonly Button _browse = new() { Text = "Browse...", AutoSize = true };
+    private readonly Button _refresh = new() { Text = "Refresh devices", AutoSize = true };
+    private readonly Label _state = new() { Text = "Ready", AutoSize = true };
+    private readonly Label _sourceFormat = new() { Text = "Select an audio source and protocol.", AutoSize = true };
+    private readonly Label _recordStatus = new() { Text = "Source recording off", AutoSize = true };
+    private readonly Label _outputHeading = Heading("3. Voice output");
+    private readonly Label _protocolHelp = new() { AutoSize = true, MaximumSize = new Size(1050, 0) };
+    private readonly RichTextBox _decoderOutput = new() { ReadOnly = true, Dock = DockStyle.Fill };
+    private readonly TextBox _transcript = new() { ReadOnly = true, Multiline = true, Dock = DockStyle.Fill, ScrollBars = ScrollBars.Vertical };
+    private readonly SignalMeterControl _meter = new() { Width = 260, Height = 42 };
+    private FlowLayoutPanel _liveRow = null!;
+    private FlowLayoutPanel _fileRow = null!;
+    private FlowLayoutPanel _phase2Row = null!;
+    private FlowLayoutPanel _cwRow = null!;
+    private FlowLayoutPanel _voiceRow = null!;
+    private Panel _morsePanel = null!;
+    private WasapiLoopbackCapture? _capture;
+    private CaptureAudioPipeline? _pipeline;
+    private MMDevice? _captureDevice;
+    private MMDevice? _playbackDevice;
+    private IWavePlayer? _playback;
+    private AudioFileReader? _playbackReader;
+    private BufferedWaveProvider? _liveVoice;
+    private DsdDecoderSession? _decoder;
+    private CancellationTokenSource? _sessionCts;
+    private Task? _liveCompletion;
+    private Task? _preparationTask;
+    private Task? _backendStartupTask;
+    private Task? _endTask;
+    private DecoderAudioConverter _converter = new();
+    private MorseDecoderState _cwState = new();
+    private DecoderMode _activeMode;
+    private bool _active;
+    private bool _ending;
+    private bool _recording;
+    private bool _closing;
+    private float _level;
+    private string? _lastRecording;
+    private string? _results;
+    private string? _sessionFailure;
 
     public MainForm()
     {
-        _engine = new SignalClassificationEngine();
-        _engine.OnClassificationUpdated += OnClassificationUpdated;
-
+        _settings = AppSettings.Load(out var settingsError);
         InitializeComponent();
-        InitializeEngine();
-        
-        // Create ToolTip for device selection help text
-        _deviceToolTip = new ToolTip();
-        _deviceToolTip.SetToolTip(_cmbDevices!, "WASAPI Loopback Capture requires ACTIVE playback on the selected device.\nFor Realtek Digital Output (S/PDIF), ensure audio is actually playing through it.");
-        
-        // Create a timer for periodic signal meter updates
-        _signalMeterTimer = new System.Windows.Forms.Timer();
-        
-        // Initialize COM once at startup (required by NAudio WASAPI)
-        InitializeCOMOnce();
+        _cwSpeed.Value = Math.Clamp(_settings.MorseWordsPerMinute, 5, 60);
+        RefreshDevices();
+        _displayTimer.Tick += (_, _) => DrainDisplay();
+        _displayTimer.Start();
+        if (settingsError != null) Log(settingsError);
+        _protocol.SelectedIndex = 0;
+        _liveMode.Checked = true;
     }
-    
-    /// <summary>
-    /// Initializes COM once at application startup. Required by NAudio WASAPI classes.
-    /// Must NOT be called again or unitialized during the application lifetime.
-    /// </summary>
-    private void InitializeCOMOnce()
+
+    private DecoderMode SelectedMode => (DecoderMode)_protocol.SelectedIndex;
+
+    private void Log(string message) => _messages.Enqueue(message);
+
+    private void DrainDisplay()
     {
-        if (_comInitialized) return;
-        
-        var hr = CoInitializeEx(IntPtr.Zero, COINIT_MULTITHREADED);
-        _comInitialized = (hr == S_OK || hr == S_FALSE);
-        
-        if (_comInitialized)
-        {
-            Log("COM initialized for WASAPI loopback capture (once at startup)");
-        }
-        else
-        {
-            Log("⚠️  WARNING: COM initialization failed!");
-        }
+        while (_messages.TryDequeue(out var message)) _decoderOutput.AppendText(message + Environment.NewLine);
+        var maximum = Math.Max(100, _settings.LogMaxLines);
+        if (_decoderOutput.Lines.Length > maximum)
+            _decoderOutput.Lines = _decoderOutput.Lines.TakeLast(maximum).ToArray();
+        _decoderOutput.SelectionStart = _decoderOutput.TextLength;
+        _decoderOutput.ScrollToCaret();
+        while (_morseText.TryDequeue(out var text)) _transcript.AppendText(text);
+        _meter.CurrentLevel = (int)(Math.Clamp(Volatile.Read(ref _level), 0, 1) * 100);
     }
 
-    private void SignalMeterTimer_Tick(object? sender, EventArgs e)
-    {
-        if (!_isListening || _signalMeter == null || _capture == null) return;
-        
-        // Signal meter is now updated in real-time from DataAvailable events
-        // This timer just provides periodic diagnostics and warnings
-        
-        var now = DateTime.UtcNow;
-        var timeSinceLast = (now - _lastAudioPacketUtc).TotalMilliseconds;
-        
-        // Update debug label with detailed stats every second
-        if ((now - _lastSignalUpdate).TotalMilliseconds >= 1000)
-        {
-            Log($"[DEBUG] Signal Meter: {_signalMeter.CurrentLevel}% (time since last packet: {timeSinceLast:F0}ms, isListening: {_isListening})");
-            
-            // Update debug label with detailed stats
-            _lblCaptureDebug?.Invoke(() => 
-            {
-                var elapsed = (now - _captureStartTime).TotalSeconds;
-                var captureRate = _totalSamplesCaptured > 0 ? (_totalSamplesCaptured / elapsed).ToString("F0") : "N/A";
-                _lblCaptureDebug.Text = $"CAPTURE DEBUG: Events={_dataAvailableCount}, Samples={_totalSamplesCaptured}, Rate={captureRate}/s, Signal={_signalMeter.CurrentLevel}%";
-            });
-            
-            // If signal meter shows 0% for extended period, warn user about potential playback issue
-            if (_signalMeter.CurrentLevel == 0 && timeSinceLast > 2000)
-            {
-                Log("⚠️  WARNING: Signal meter at 0% for >2 seconds!");
-                Log("   Possible causes:");
-                Log("   1. No audio playing through selected device");
-                Log("   2. Device not set as default playback");
-                Log("   3. Driver doesn't support loopback on this device");
-                Log("   4. Digital output may need cable connected to activate");
-                Log("   5. Windows muted the digital output");
-                
-                // Check if device is muted
-                try
-                {
-                    var enumerator = new MMDeviceEnumerator();
-                    var devices = enumerator.EnumerateAudioEndPoints(DataFlow.Render, DeviceState.Active);
-                    var selectedIndex = _cmbDevices?.SelectedIndex ?? -1;
-                    if (selectedIndex >= 0 && selectedIndex < devices.Count)
-                    {
-                        var device = devices.ElementAt(selectedIndex);
-                        bool isMuted = device.AudioEndpointVolume.Mute;
-                        Log($"   Device Muted Status: {isMuted}");
-                    }
-                }
-                catch (Exception ex)
-                {
-                    Log($"   Could not check mute status: {ex.Message}");
-                }
-            }
-            
-            _lastSignalUpdate = now;
-        }
-    }
-
-    private void InitializeEngine()
-    {
-        _lastAudioPacketUtc = DateTime.UtcNow;
-        Log("Signal Classification Engine initialized");
-        
-        // Reset signal meter to 0 on startup
-        if (_signalMeter != null)
-        {
-            _signalMeter.CurrentLevel = 0;
-        }
-    }
-
-    private void EnableLiveMode()
-    {
-        StopAudioPlayback();
-        PopulateDeviceList();
-        
-        // Reset signal meter and timestamp when switching to live mode
-        _lastAudioPacketUtc = DateTime.UtcNow;
-        if (_signalMeter != null)
-        {
-            _signalMeter.CurrentLevel = 0;
-        }
-        
-        Log("Switched to Live WASAPI Loopback mode");
-    }
-
-    private void BtnToggleListen_Click(object? sender, EventArgs e)
-    {
-        if (_rbLiveMode!.Checked && !_isListening)
-        {
-            StartLiveCapture();
-        }
-        else if (_isListening)
-        {
-            StopLiveCapture();
-        }
-    }
-
-    private void BtnTestPlayback_Click(object? sender, EventArgs e)
-    {
-        Log("═══════════════════════════════════════════════════════════");
-        Log("🔊 PLAYBACK TEST MODE");
-        Log("═══════════════════════════════════════════════════════════");
-        
-        var deviceIndex = _cmbDevices!.SelectedIndex;
-        if (deviceIndex < 0)
-        {
-            Log("ERROR: No audio device selected");
-            return;
-        }
-
-        var enumerator = new MMDeviceEnumerator();
-        var devices = enumerator.EnumerateAudioEndPoints(DataFlow.Render, DeviceState.Active);
-        var device = devices.ElementAt(deviceIndex);
-
-        Log($"Testing playback on: {device.FriendlyName}");
-        Log($"Device ID: {device.ID ?? "N/A"}");
-        
-        // Check if this is the default playback device
-        var defaultPlayback = enumerator.GetDefaultAudioEndpoint(DataFlow.Render, Role.Multimedia);
-        bool isDefault = device.ID == defaultPlayback.ID;
-        Log($"Is Default Playback Device: {isDefault}");
-        
-        if (!isDefault)
-        {
-            Log("⚠️  WARNING: This is NOT the default playback device!");
-            Log("   WASAPI Loopback may not capture audio unless this device is set as default.");
-            Log("   To fix: Right-click speaker icon → Sound settings → Playback tab");
-            Log("   Select this device → Set as Default");
-        }
-        
-        // Check mute status
-        try
-        {
-            bool isMuted = device.AudioEndpointVolume.Mute;
-            Log($"Device Muted: {isMuted}");
-            if (isMuted)
-            {
-                Log("⚠️  Device is muted! Unmute it to test playback.");
-            }
-        }
-        catch (Exception ex)
-        {
-            Log($"Could not check mute status: {ex.Message}");
-        }
-        
-        // Check active audio sessions
-        var sessionCount = device.AudioSessionManager.Sessions.Count;
-        Log($"Active Audio Sessions: {sessionCount}");
-        
-        if (sessionCount == 0)
-        {
-            Log("⚠️  No active audio sessions detected!");
-            Log("   This means no application is currently playing audio through this device.");
-            Log("   To test: Open Windows Media Player or any media player and play a sound");
-            Log("   while this device is selected as default playback.");
-        }
-        
-        // Check if digital output needs cable
-        bool isDigital = device.FriendlyName.Contains("Digital", StringComparison.OrdinalIgnoreCase) ||
-                        device.FriendlyName.Contains("SPDIF", StringComparison.OrdinalIgnoreCase);
-        if (isDigital)
-        {
-            Log("⚠️  DIGITAL OUTPUT DETECTED:");
-            Log("   Some Realtek S/PDIF outputs require a cable to be connected");
-            Log("   to activate the output. Try connecting an optical cable.");
-            Log("   Without a cable, the output may be disabled or silent.");
-        }
-        
-        Log("═══════════════════════════════════════════════════════════");
-        Log("NEXT STEPS:");
-        Log("1. If not default: Set this device as Windows default playback");
-        Log("2. Unmute the device if muted");
-        Log("3. Play audio (music, system sounds) through this device");
-        Log("4. Watch for 'Active Audio Sessions' to increase");
-        Log("5. Then try 'Start Live Tap' again");
-        Log("═══════════════════════════════════════════════════════════");
-    }
-
-    private void BtnSetDefault_Click(object? sender, EventArgs e)
-    {
-        var deviceIndex = _cmbDevices!.SelectedIndex;
-        if (deviceIndex < 0)
-        {
-            Log("ERROR: No audio device selected");
-            return;
-        }
-
-        var enumerator = new MMDeviceEnumerator();
-        var devices = enumerator.EnumerateAudioEndPoints(DataFlow.Render, DeviceState.Active);
-        var device = devices.ElementAt(deviceIndex);
-
-        try
-        {
-            // Note: SetDefaultAudioEndpoint requires admin privileges and may fail in some scenarios
-            // We'll provide instructions instead of attempting the API call
-            Log("ℹ️  MANUAL INSTRUCTION:");
-            Log("   To set this device as default playback:");
-            Log("   1. Right-click speaker icon in system tray");
-            Log("   2. Select 'Sound settings' or 'Sounds'");
-            Log("   3. Go to 'Playback' tab");
-            Log("   4. Find and select '" + device.FriendlyName + "'");
-            Log("   5. Click 'Set as Default'");
-            Log("   6. Click OK");
-            Log("");
-            Log("After setting as default, play audio through this device.");
-            Log("Then click 'Start Live Tap' to begin loopback capture.");
-        }
-        catch (Exception ex)
-        {
-            Log($"❌ Error setting default: {ex.Message}");
-            Log("   This may require administrator privileges or the device may be in use.");
-        }
-    }
-
-    private async void BtnScanSources_Click(object? sender, EventArgs e)
+    private void RefreshDevices()
     {
         try
         {
-            Log("═══════════════════════════════════════════════════════════");
-            Log("🔍 AUDIO SOURCE SCANNER - ACTIVE SIGNAL DETECTION");
-            Log("═══════════════════════════════════════════════════════════");
-            
-            _btnScanSources.Enabled = false;
-            if (_lblScanResults != null)
+            var sourceId = (_sourceDevices.SelectedItem as AudioDevice)?.Id ?? _settings.SelectedRenderDevice;
+            var outputId = (_outputDevices.SelectedItem as AudioDevice)?.Id ?? _settings.SelectedPlaybackDevice;
+            using var enumerator = new MMDeviceEnumerator();
+            var devices = enumerator.EnumerateAudioEndPoints(DataFlow.Render, DeviceState.Active);
+            _sourceDevices.Items.Clear();
+            _outputDevices.Items.Clear();
+            foreach (var device in devices)
             {
-                _lblScanResults.Text = "SCANNING... Please wait...";
-                _lblScanResults.Refresh();
+                using (device)
+                {
+                    var item = new AudioDevice(device.ID, device.FriendlyName);
+                    _sourceDevices.Items.Add(item);
+                    _outputDevices.Items.Add(item);
+                }
             }
-            
-            // Run scan on background thread
-            var scanResults = await Task.Run(() => ScanAllAudioSources());
-            
-            Log($"SCAN RESULTS LENGTH: {scanResults.Length} characters");
-            Log($"First 200 chars:\n{scanResults.Substring(0, Math.Min(200, scanResults.Length))}");
-            
-            // Update UI on main thread
-            if (_lblScanResults != null)
+            using var defaultOutput = enumerator.GetDefaultAudioEndpoint(DataFlow.Render, Role.Multimedia);
+            SelectDevice(_sourceDevices, sourceId);
+            SelectDevice(_outputDevices, string.IsNullOrEmpty(outputId) ? defaultOutput.ID : outputId);
+        }
+        catch (Exception ex) { Log($"Audio devices could not be listed: {ex.Message}"); }
+    }
+
+    private static void SelectDevice(ComboBox combo, string id)
+    {
+        var match = combo.Items.Cast<AudioDevice>().FirstOrDefault(d => d.Id == id || d.Name == id);
+        if (match != null) combo.SelectedItem = match;
+        else if (combo.Items.Count > 0) combo.SelectedIndex = 0;
+    }
+
+    private void UpdateControls()
+    {
+        var editable = !_active && !_ending;
+        _liveRow.Visible = _liveMode.Checked;
+        _fileRow.Visible = _fileMode.Checked;
+        _phase2Row.Visible = SelectedMode == DecoderMode.P25Phase2;
+        _cwRow.Visible = SelectedMode == DecoderMode.Morse;
+        _morsePanel.Visible = SelectedMode == DecoderMode.Morse;
+        _voiceRow.Visible = SelectedMode != DecoderMode.Morse || _fileMode.Checked;
+        _outputHeading.Text = SelectedMode == DecoderMode.Morse ? "3. Preview output" : "3. Voice output";
+        _inverted.Visible = SelectedMode is DecoderMode.Dmr or DecoderMode.Nxdn48 or DecoderMode.Nxdn96;
+        if (!_inverted.Visible) _inverted.Checked = false;
+        _protocolHelp.Text = SelectedMode switch
+        {
+            DecoderMode.Auto => "Auto detects DMR and P25. Select NXDN or System Fusion explicitly. Encrypted calls remain muted.",
+            DecoderMode.P25Phase2 => "P25 Phase 2 traffic may require WACN + system ID + NAC (11 hex digits). No automatic radio tuning.",
+            DecoderMode.Morse => "Use a clean keyed CW tone. Set its sending speed; text continues across audio packets.",
+            _ => "Use unfiltered SDR discriminator audio, not decoded speech or stereo I/Q. Encrypted calls remain muted."
+        };
+        foreach (var control in new Control[] { _liveMode, _fileMode, _protocol, _sourceDevices, _outputDevices,
+            _browse, _refresh, _settingsButton, _inverted, _phase2Parameters, _cwSpeed, _monitorVoice })
+            control.Enabled = editable;
+        _start.Enabled = !_ending;
+        _start.Text = _active ? "Stop decoding" : "Start decoding";
+        _record.Enabled = _active && _capture != null && !_ending;
+        _playSource.Enabled = editable && _fileMode.Checked && File.Exists(_wavPath.Text);
+        _useRecording.Enabled = editable && File.Exists(_lastRecording);
+        _openResults.Enabled = editable && _results != null;
+        _monitorVoice.Visible = SelectedMode != DecoderMode.Morse;
+    }
+
+    private string ResolveDecoder()
+    {
+        if (!string.IsNullOrWhiteSpace(_settings.DecoderExecutablePath))
+            return Path.GetFullPath(_settings.DecoderExecutablePath);
+        for (var directory = new DirectoryInfo(AppContext.BaseDirectory); directory != null; directory = directory.Parent)
+        {
+            var path = Path.Combine(directory.FullName, "tools", "dsd-fme", "dsd-fme-portable", "dsd-fme", "dsd-fme.exe");
+            if (File.Exists(path)) return path;
+        }
+        throw new FileNotFoundException("DSD-FME was not found. Run Install-Decoder.ps1, or select dsd-fme.exe in Settings.");
+    }
+
+    private async Task StartDecodingAsync()
+    {
+        if (_active) { await EndSessionAsync(cancelled: true); return; }
+        _active = true;
+        _sessionFailure = null;
+        _activeMode = SelectedMode;
+        _results = null;
+        _converter = new DecoderAudioConverter();
+        _cwState = new MorseDecoderState { WordsPerMinute = (int)_cwSpeed.Value, EnergyThreshold = _settings.MorseEnergyThreshold };
+        _sessionCts = new CancellationTokenSource();
+        var token = _sessionCts.Token;
+        _decoderOutput.Clear();
+        _transcript.Clear();
+        UpdateControls();
+        try
+        {
+            StopPlayback();
+            if (_liveMode.Checked && _sourceDevices.SelectedItem is not AudioDevice)
+                throw new InvalidOperationException("Select the SDR's audio output device.");
+            if (_fileMode.Checked && !File.Exists(_wavPath.Text))
+                throw new FileNotFoundException("Select an existing WAV recording.");
+            var root = string.IsNullOrWhiteSpace(_settings.DecodedOutputFolder)
+                ? Path.Combine(AppContext.BaseDirectory, "Decoded") : _settings.DecodedOutputFolder;
+            _results = Path.Combine(root, DateTime.Now.ToString("yyyyMMdd_HHmmss_fff") + "_" + Guid.NewGuid().ToString("N")[..8]);
+            Directory.CreateDirectory(_results);
+            if (_fileMode.Checked) _sourceFormat.Text = Path.GetFileName(_wavPath.Text) + " | converted to 48 kHz mono";
+            _settings.SelectedRenderDevice = (_sourceDevices.SelectedItem as AudioDevice)?.Id ?? "";
+            _settings.SelectedPlaybackDevice = (_outputDevices.SelectedItem as AudioDevice)?.Id ?? "";
+            _settings.MorseWordsPerMinute = (int)_cwSpeed.Value;
+            try { _settings.Save(); }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { Log($"Preferences were not saved: {ex.Message}"); }
+            if (_liveMode.Checked && _activeMode != DecoderMode.Morse && _monitorVoice.Checked &&
+                (_sourceDevices.SelectedItem as AudioDevice)?.Id == (_outputDevices.SelectedItem as AudioDevice)?.Id)
+                throw new InvalidOperationException("Choose a different voice output from the SDR loopback source, or turn off 'Play decoded voice', to prevent audio feedback.");
+
+            string? inputFile = null;
+            if (_activeMode != DecoderMode.Morse)
             {
-                try
+                var executable = ResolveDecoder();
+                if (_fileMode.Checked)
                 {
-                    if (_lblScanResults.InvokeRequired)
-                    {
-                        _lblScanResults.Invoke(new Action(() => 
-                        {
-                            _lblScanResults.Text = scanResults;
-                            _lblScanResults.Refresh();
-                            _btnScanSources.Enabled = true;
-                        }));
-                    }
-                    else
-                    {
-                        _lblScanResults.Text = scanResults;
-                        _lblScanResults.Refresh();
-                        _btnScanSources.Enabled = true;
-                    }
+                    _state.Text = "Preparing WAV input...";
+                    Directory.CreateDirectory(_results);
+                    inputFile = "decoder-input.wav";
+                    var path = _wavPath.Text;
+                    _preparationTask = Task.Run(() => PrepareWav(path, Path.Combine(_results, inputFile), token), token);
+                    await _preparationTask;
+                    token.ThrowIfCancellationRequested();
                 }
-                catch (Exception ex)
-                {
-                    MessageBox.Show($"Error updating UI: {ex.Message}\n\nType: {ex.GetType().Name}", "UI Update Error", MessageBoxButtons.OK, MessageBoxIcon.Error);
-                    _btnScanSources?.Invoke(() => { _btnScanSources.Enabled = true; });
-                }
+                _decoder = new DsdDecoderSession(executable, _activeMode, _results, Log, ReceiveVoice, FailSession);
+                var parameters = _activeMode == DecoderMode.P25Phase2 ? _phase2Parameters.Text.Trim() : "";
+                _backendStartupTask = _decoder.StartAsync(inputFile, _inverted.Checked, parameters, token);
+                await _backendStartupTask;
+                token.ThrowIfCancellationRequested();
+            }
+            if (_liveMode.Checked)
+            {
+                if (_decoder != null && _monitorVoice.Checked) StartVoicePlayback(_decoder.VoiceFormat);
+                StartCapture();
+                _state.Text = $"Listening - {DecoderModes.Name(_activeMode)}";
+                if (_decoder != null) _liveCompletion = WatchDecoderAsync(_decoder, token);
             }
             else
             {
-                MessageBox.Show("Scan results TextBox not found!", "Error", MessageBoxButtons.OK, MessageBoxIcon.Error);
-                _btnScanSources?.Invoke(() => { _btnScanSources.Enabled = true; });
-            }
-            
-            Log("═══════════════════════════════════════════════════════════");
-            Log("SCAN COMPLETE - Review results above");
-            Log("═══════════════════════════════════════════════════════════");
-        }
-        catch (Exception ex)
-        {
-            Log($"❌ SCAN ERROR: {ex.Message}");
-            Log($"Stack: {ex.StackTrace}");
-            
-            if (_lblScanResults != null)
-            {
-                if (_lblScanResults.InvokeRequired)
-                {
-                    _lblScanResults.Invoke(new Action(() => 
-                    {
-                        _lblScanResults.Text = $"ERROR: {ex.Message}\n\nClick '🔍 Scan Sources' again to retry.";
-                        _btnScanSources.Enabled = true;
-                    }));
-                }
+                _state.Text = $"Decoding WAV - {DecoderModes.Name(_activeMode)}";
+                if (_decoder != null) await _decoder.WaitForCompletionAsync(token);
                 else
                 {
-                    _lblScanResults.Text = $"ERROR: {ex.Message}\n\nClick '🔍 Scan Sources' again to retry.";
-                    _btnScanSources.Enabled = true;
+                    var path = _wavPath.Text;
+                    _preparationTask = Task.Run(() => ReadMorseWav(path, token), token);
+                    await _preparationTask;
                 }
+                await EndSessionAsync(cancelled: false);
             }
         }
-    }
-
-    private string ScanAllAudioSources()
-    {
-        try
-        {
-            var enumerator = new MMDeviceEnumerator();
-            var renderDevices = enumerator.EnumerateAudioEndPoints(DataFlow.Render, DeviceState.Active);
-            var captureDevices = enumerator.EnumerateAudioEndPoints(DataFlow.Capture, DeviceState.Active);
-            
-            var sb = new System.Text.StringBuilder();
-            sb.AppendLine("═══════════════════════════════════════════════════════════");
-            sb.AppendLine("🔍 AUDIO SOURCE SCAN RESULTS");
-            sb.AppendLine("═══════════════════════════════════════════════════════════");
-            sb.AppendLine($"Scan Time: {DateTime.Now:HH:mm:ss.fff}");
-            sb.AppendLine("");
-            
-            // Scan RENDER (playback) devices - what's actually playing audio
-            sb.AppendLine("📤 RENDER DEVICES (Playback Output):");
-            sb.AppendLine("   These are speakers/headphones/digital outputs sending audio OUT:");
-            sb.AppendLine("");
-            
-            int renderIndex = 0;
-            foreach (var device in renderDevices)
-            {
-                renderIndex++;
-                var volumeLevel = GetDeviceVolumeLevel(device);
-                var sessionCount = device.AudioSessionManager.Sessions.Count;
-                var isDefault = enumerator.GetDefaultAudioEndpoint(DataFlow.Render, Role.Multimedia).ID == device.ID;
-                var isMuted = device.AudioEndpointVolume.Mute;
-                
-                sb.AppendLine($"   [{renderIndex}] {device.FriendlyName}");
-                sb.AppendLine($"       ID: {device.ID}");
-                sb.AppendLine($"       Volume Level: {volumeLevel:F2}% (RMS)");
-                sb.AppendLine($"       Active Sessions: {sessionCount}");
-                sb.AppendLine($"       Is Default: {(isDefault ? "✅ YES" : "❌ NO")}");
-                sb.AppendLine($"       Muted: {(isMuted ? "⚠️ YES" : "❌ NO")}");
-                
-                // Classify the device
-                if (volumeLevel > 5.0)
-                {
-                    sb.AppendLine($"       ⭐⭐⭐ SIGNAL DETECTED! Strong audio activity.");
-                }
-                else if (volumeLevel > 1.0)
-                {
-                    sb.AppendLine($"       ⭐ Signal detected. Low-level audio activity.");
-                }
-                else if (sessionCount > 0)
-                {
-                    sb.AppendLine($"       ℹ️ No signal, but sessions active. Audio may be silent.");
-                }
-                else
-                {
-                    sb.AppendLine($"       ❌ NO SIGNAL - Device is idle or muted.");
-                }
-                
-                // Special warnings for digital outputs
-                if (device.FriendlyName.Contains("Digital", StringComparison.OrdinalIgnoreCase) ||
-                    device.FriendlyName.Contains("SPDIF", StringComparison.OrdinalIgnoreCase))
-                {
-                    sb.AppendLine($"       ⚠️ DIGITAL OUTPUT: May require cable connected to activate.");
-                }
-                
-                sb.AppendLine("");
-            }
-            
-            if (renderIndex == 0)
-            {
-                sb.AppendLine("   No render devices found!");
-                sb.AppendLine("");
-            }
-            
-            // Scan CAPTURE (input) devices - what's receiving audio
-            sb.AppendLine("📥 CAPTURE DEVICES (Input/Microphone):");
-            sb.AppendLine("   These are microphones/recording inputs receiving audio IN:");
-            sb.AppendLine("");
-            
-            int captureIndex = 0;
-            foreach (var device in captureDevices)
-            {
-                captureIndex++;
-                var volumeLevel = GetDeviceVolumeLevel(device);
-                var sessionCount = device.AudioSessionManager.Sessions.Count;
-                
-                sb.AppendLine($"   [{captureIndex}] {device.FriendlyName}");
-                sb.AppendLine($"       ID: {device.ID}");
-                sb.AppendLine($"       Volume Level: {volumeLevel:F2}% (RMS)");
-                sb.AppendLine($"       Active Sessions: {sessionCount}");
-                
-                if (volumeLevel > 5.0)
-                {
-                    sb.AppendLine($"       ⭐⭐⭐ SIGNAL DETECTED! Strong audio activity.");
-                }
-                else if (volumeLevel > 1.0)
-                {
-                    sb.AppendLine($"       ⭐ Signal detected. Low-level audio activity.");
-                }
-                else if (sessionCount > 0)
-                {
-                    sb.AppendLine($"       ℹ️ No signal, but sessions active.");
-                }
-                else
-                {
-                    sb.AppendLine($"       ❌ NO SIGNAL - Device is idle or muted.");
-                }
-                
-                sb.AppendLine("");
-            }
-            
-            if (captureIndex == 0)
-            {
-                sb.AppendLine("   No capture devices found!");
-                sb.AppendLine("");
-            }
-            
-            // Summary and recommendations
-            sb.AppendLine("═══════════════════════════════════════════════════════════");
-            sb.AppendLine("📊 SUMMARY & RECOMMENDATIONS:");
-            sb.AppendLine("═══════════════════════════════════════════════════════════");
-            sb.AppendLine("");
-            
-            var devicesWithSignal = renderDevices.Where(d => GetDeviceVolumeLevel(d) > 5.0).ToList();
-            var defaultDevice = enumerator.GetDefaultAudioEndpoint(DataFlow.Render, Role.Multimedia);
-            var defaultVolume = GetDeviceVolumeLevel(defaultDevice);
-            
-            if (devicesWithSignal.Count > 0)
-            {
-                sb.AppendLine("✅ DEVICES WITH ACTIVE SIGNAL:");
-                foreach (var device in devicesWithSignal)
-                {
-                    sb.AppendLine($"   • {device.FriendlyName} ({GetDeviceVolumeLevel(device):F1}% volume)");
-                }
-                sb.AppendLine("");
-            }
-            
-            if (defaultVolume > 5.0)
-            {
-                sb.AppendLine("✅ DEFAULT DEVICE HAS SIGNAL:");
-                sb.AppendLine($"   • {defaultDevice.FriendlyName} ({defaultVolume:F1}% volume)");
-                sb.AppendLine("   This device should work for loopback capture!");
-                sb.AppendLine("");
-            }
-            
-            if (defaultVolume < 1.0 && defaultVolumeLevel(enumerator, defaultDevice))
-            {
-                sb.AppendLine("⚠️  DEFAULT DEVICE IS SILENT:");
-                sb.AppendLine($"   • {defaultDevice.FriendlyName}");
-                sb.AppendLine("   No audio is playing through your default device.");
-                sb.AppendLine("   Solutions:");
-                sb.AppendLine("   1. Play music/system sounds to test");
-                sb.AppendLine("   2. Check if device is muted");
-                sb.AppendLine("   3. Try a different device with signal");
-                sb.AppendLine("");
-            }
-            
-            var digitalDevices = renderDevices.Where(d => 
-                d.FriendlyName.Contains("Digital", StringComparison.OrdinalIgnoreCase) ||
-                d.FriendlyName.Contains("SPDIF", StringComparison.OrdinalIgnoreCase)).ToList();
-            
-            if (digitalDevices.Count > 0 && devicesWithSignal.All(d => !d.FriendlyName.Contains("Digital")))
-            {
-                sb.AppendLine("⚠️  DIGITAL OUTPUTS DETECTED BUT NO SIGNAL:");
-                foreach (var device in digitalDevices)
-                {
-                    sb.AppendLine($"   • {device.FriendlyName}");
-                }
-                sb.AppendLine("   Some Realtek S/PDIF outputs require a cable to activate.");
-                sb.AppendLine("   Try connecting an optical cable and play audio again.");
-                sb.AppendLine("");
-            }
-            
-            if (devicesWithSignal.Count == 0)
-            {
-                sb.AppendLine("❌ NO DEVICES DETECTED WITH AUDIO SIGNAL:");
-                sb.AppendLine("   Possible causes:");
-                sb.AppendLine("   • No applications are playing audio");
-                sb.AppendLine("   • All devices are muted");
-                sb.AppendLine("   • System volume is at 0%");
-                sb.AppendLine("");
-                sb.AppendLine("   To test:");
-                sb.AppendLine("   1. Open Windows Media Player or any media player");
-                sb.AppendLine("   2. Play a music file or system sound");
-                sb.AppendLine("   3. Click '🔍 Scan Sources' again");
-                sb.AppendLine("");
-            }
-            
-            sb.AppendLine("═══════════════════════════════════════════════════════════");
-            
-            return sb.ToString();
-        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { }
         catch (Exception ex)
         {
-            return $"SCAN ERROR: {ex.Message}\n\nStack trace:\n{ex.StackTrace}";
+            _sessionFailure = ex.Message;
+            Log($"Decoding failed: {ex.Message}");
+            await EndSessionAsync(cancelled: true);
         }
     }
 
-    private float GetDeviceVolumeLevel(MMDevice device)
+    private async Task WatchDecoderAsync(DsdDecoderSession decoder, CancellationToken token)
     {
         try
         {
-            // Method 1: Check master volume level from AudioEndpointVolume
-            float masterVolume = device.AudioEndpointVolume.MasterVolumeLevelScalar;
-            
-            // Method 2: Check active session volumes
-            var sessions = device.AudioSessionManager.Sessions;
-            float totalSessionVolume = 0;
-            int activeSessions = 0;
-            
-            for (int i = 0; i < sessions.Count; i++)
-            {
-                var session = sessions[i];
-                // Skip muted sessions
-                if (session.SimpleAudioVolume.Mute)
-                    continue;
-                
-                float sessionVol = session.SimpleAudioVolume.Volume;
-                if (sessionVol > 0.01f)
-                {
-                    totalSessionVolume += sessionVol;
-                    activeSessions++;
-                }
-            }
-            
-            // Combine both measurements for better accuracy
-            // Weight master volume at 40% and session volumes at 60%
-            float sessionAvg = activeSessions > 0 ? (totalSessionVolume / activeSessions) : 0f;
-            float combinedVolume = (masterVolume * 0.4f) + (sessionAvg * 0.6f);
-            
-            // Convert to percentage (0-100%)
-            float result = Math.Min(100.0f, combinedVolume * 100.0f);
-            return result;
+            await decoder.WaitForCompletionAsync(token);
+            if (!token.IsCancellationRequested) FailSession(new IOException("The live decoder exited unexpectedly."));
         }
-        catch (Exception ex)
-        {
-            Log($"[DEBUG] GetDeviceVolumeLevel error for {device.FriendlyName}: {ex.Message}");
-            return 0.0f;
-        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { }
+        catch (Exception ex) { if (!token.IsCancellationRequested) FailSession(ex); }
     }
 
-    private bool defaultVolumeLevel(MMDeviceEnumerator enumerator, MMDevice device)
+    private void StartCapture()
     {
-        try
-        {
-            float volume = GetDeviceVolumeLevel(device);
-            return volume > 5.0f;
-        }
-        catch
-        {
-            return false;
-        }
-    }
-
-    private void EnableFileMode()
-    {
-        StopLiveCapture();
-        _txtWavPath!.Clear();
-        Log("Switched to WAV File Analysis mode");
-    }
-
-    private void PopulateDeviceList()
-    {
-        try
-        {
-            var enumerator = new MMDeviceEnumerator();
-            var devices = enumerator.EnumerateAudioEndPoints(DataFlow.Render, DeviceState.Active);
-
-            _cmbDevices!.Items.Clear();
-            foreach (var device in devices)
-            {
-                _cmbDevices!.Items.Add(device.FriendlyName);
-            }
-
-            if (_cmbDevices!.Items.Count > 0)
-            {
-                _cmbDevices!.SelectedIndex = 0;
-            }
-
-            Log($"Found {_cmbDevices!.Items.Count} audio render endpoints");
-        }
-        catch (Exception ex)
-        {
-            Log($"Error enumerating devices: {ex.Message}");
-        }
-    }
-
-    private async void BtnRefreshDevices_Click(object? sender, EventArgs e)
-    {
-        _cmbDevices!.Enabled = false;
-        await Task.Delay(100);
-        PopulateDeviceList();
-        _cmbDevices!.Enabled = true;
-    }
-
-    private void StartLiveCapture()
-    {
-        try
-        {
-            var deviceIndex = _cmbDevices!.SelectedIndex;
-            if (deviceIndex < 0)
-            {
-                Log("No audio device selected");
-                return;
-            }
-
-            // COM is already initialized at startup - no need to initialize again
-            
-            var enumerator = new MMDeviceEnumerator();
-            var devices = enumerator.EnumerateAudioEndPoints(DataFlow.Render, DeviceState.Active);
-            var device = devices.ElementAt(deviceIndex);
-
-            // COMPREHENSIVE DEVICE DEBUGGING
-            Log("═══════════════════════════════════════════════════════════");
-            Log("🔍 CAPTURE DIAGNOSTICS STARTING");
-            Log("═══════════════════════════════════════════════════════════");
-            Log($"Selected Device Index: {deviceIndex}");
-            Log($"Device Friendly Name: {device.FriendlyName}");
-            Log($"Device ID: {device.ID ?? "N/A"}");
-            Log($"Device State: {device.State}");
-            
-            // Check if this is a digital output (needed for format configuration)
-            bool isDigitalOutput = device.FriendlyName.Contains("Digital", StringComparison.OrdinalIgnoreCase) || 
-                                   device.FriendlyName.Contains("SPDIF", StringComparison.OrdinalIgnoreCase) ||
-                                   device.FriendlyName.Contains("S/PDIF", StringComparison.OrdinalIgnoreCase);
-            Log($"Is Digital Output: {isDigitalOutput}");
-            
-            // Check default audio endpoint
-            var defaultPlayback = enumerator.GetDefaultAudioEndpoint(DataFlow.Render, Role.Multimedia);
-            Log($"Default Playback Device: {defaultPlayback.FriendlyName}");
-            Log($"Selected device is default: {device.ID == defaultPlayback.ID}");
-            
-            // Check if device has active streams
-            var sessionCount = device.AudioSessionManager.Sessions.Count;
-            Log($"Device Audio Sessions Count: {sessionCount}");
-            
-            // Warn if no active audio sessions (loopback requires active audio)
-            if (sessionCount == 0)
-            {
-                Log("⚠️  WARNING: No active audio sessions detected!");
-                Log("   Loopback capture requires ACTIVE audio routing through this device.");
-                Log("   To fix:");
-                Log("   1. Open Windows Sound Settings");
-                Log("   2. Select this device as default playback");
-                Log("   3. Play any audio (music, video, system sounds)");
-                Log("   4. Wait for sessions count to increase above 0");
-            }
-            
-            // Create capture - NAudio 2.2.1 WasapiLoopbackCapture only supports 0-1 arg constructors
-            _capture = new WasapiLoopbackCapture(device);
-            
-            // Explicitly set ShareMode (critical for digital outputs)
-            _capture.ShareMode = AudioClientShareMode.Shared;
-            
-            Log($"Capture ShareMode: {_capture.ShareMode}");
-            Log($"Capture Format: {_capture.WaveFormat.SampleRate}Hz, {_capture.WaveFormat.BitsPerSample}-bit, {_capture.WaveFormat.Encoding}");
-
-            // Reset debug counters
-            _dataAvailableCount = 0;
-            _totalSamplesCaptured = 0;
-            _captureStartTime = DateTime.UtcNow;
-            _captureFailurePending = 0;
-            _engine.Reset();
-            var capture = _capture;
-            var format = capture.WaveFormat;
-            var lastMeterUpdate = DateTime.MinValue;
-            var pipeline = new CaptureAudioPipeline(format, samples =>
-            {
-                _engine.PushSamples(samples, format.SampleRate, format.Channels);
-                var now = DateTime.UtcNow;
-                if ((now - lastMeterUpdate).TotalMilliseconds >= 100)
-                {
-                    lastMeterUpdate = now;
-                    var level = CalculateRmsFromSamples(samples);
-                    BeginInvoke(() =>
-                    {
-                        if (_capture != capture) return;
-                        UpdateSignalMeter(level);
-                        _lblCaptureDebug!.Text = $"CAPTURE DEBUG: Events={_dataAvailableCount}, Frames={Interlocked.Read(ref _totalSamplesCaptured)}";
-                        _lblCaptureDebug.ForeColor = Color.LimeGreen;
-                    });
-                }
-            });
-            _capturePipeline = pipeline;
-
-            // Set up data available handler - fires whenever audio data is received
-            // IMPORTANT: Must subscribe BEFORE calling StartRecording()
-            _capture!.DataAvailable += (s, e) =>
-            {
-                if (_capture != capture || Volatile.Read(ref _captureFailurePending) != 0) return;
-                try
-                {
-                    pipeline.PushPacket(e.Buffer, e.BytesRecorded);
-                    Interlocked.Increment(ref _dataAvailableCount);
-                    Interlocked.Add(ref _totalSamplesCaptured, e.BytesRecorded / format.BlockAlign);
-                    if (e.BytesRecorded > 0)
-                        _lastAudioPacketUtc = DateTime.UtcNow;
-                }
-                catch (Exception ex)
-                {
-                    if (Interlocked.Exchange(ref _captureFailurePending, 1) == 0)
-                    {
-                        BeginInvoke(() =>
-                        {
-                            if (_capture != capture) return;
-                            Log($"Audio capture failed; recording may be incomplete: {ex.Message}");
-                            StopLiveCapture();
-                            _lblRecordingStatus!.Text = "Capture error - recording incomplete";
-                            _lblRecordingStatus.ForeColor = Color.OrangeRed;
-                        });
-                    }
-                }
-            };
-            capture.RecordingStopped += (s, e) =>
-            {
-                if (e.Exception != null)
-                {
-                    Interlocked.Exchange(ref _captureFailurePending, 1);
-                    BeginInvoke(() =>
-                    {
-                        if (_capture != capture) return;
-                        Log($"Audio device stopped unexpectedly: {e.Exception.Message}");
-                        StopLiveCapture();
-                        _lblRecordingStatus!.Text = "Device error - recording incomplete";
-                        _lblRecordingStatus.ForeColor = Color.OrangeRed;
-                    });
-                }
-            };
-
-            Log($"Starting live capture on: {device.FriendlyName}");
-            
-            // IMPORTANT: WASAPI Loopback Capture requires active playback on the selected device.
-            // If no audio is playing through this device, nothing will be captured.
-            // For Realtek Digital Output (S/PDIF), ensure actual audio is being sent to it.
-            Log("═══════════════════════════════════════════════════════════");
-            Log("⚠️  WASAPI LOOPBACK REQUIREMENT:");
-            Log($"   Device: {device.FriendlyName}");
-            Log("   This device MUST have ACTIVE audio playback for loopback to work.");
-            Log("   For Realtek Digital Output (S/PDIF):");
-            Log("   - Set it as Windows default playback device");
-            Log("   - Ensure audio is routing to this output (not speakers)");
-            Log("   - Some systems require official Realtek drivers");
-            Log("═══════════════════════════════════════════════════════════");
-            
-            // Add extra logging before StartRecording
-            Log($"[DEBUG] About to call StartRecording() on {_capture.WaveFormat}");
-            Log($"[DEBUG] Capture State before: {_capture.CaptureState}");
-            
-            try
-            {
-                _capture!.StartRecording();
-                
-                // Verify capture started successfully
-                Log($"[DEBUG] Capture State after StartRecording: {_capture.CaptureState}");
-                
-                if (_capture.CaptureState == NAudio.CoreAudioApi.CaptureState.Starting)
-                {
-                    Log("✓ StartRecording() succeeded - capture thread is starting");
-                }
-                else
-                {
-                    Log($"⚠️  Unexpected capture state: {_capture.CaptureState}");
-                }
-            }
-            catch (Exception startEx)
-            {
-                Log($"❌ ERROR in StartRecording(): {startEx.Message}");
-                Log($"   Stack trace: {startEx.StackTrace}");
-                
-                // Check if it's a known issue
-                if (startEx.Message.Contains("device") || startEx.Message.Contains("invalid"))
-                {
-                    Log("⚠️  This may be a device initialization error.");
-                    Log("   Try setting the device as Windows default playback.");
-                }
-                
-                throw; // Re-throw to let caller know it failed
-            }
-            
-            Log($"Capture Started at: {_captureStartTime:HH:mm:ss.fff}");
-            
-            // Start the signal meter timer to periodically update the display
-            _signalMeterTimer!.Start();
-            _isListening = true;
-            _silenceWatchdogTimer!.Start();
-            _btnToggleListen!.Text = "Stop Live Tap";
-            _btnToggleListen!.BackColor = Color.FromArgb(180, 50, 50);
-            
-            // Schedule a diagnostic check after 2 seconds
-            Task.Delay(2000).ContinueWith(t => 
-            {
-                Log($"[DIAGNOSTIC] After 2s: DataAvailable events={_dataAvailableCount}, Total samples={_totalSamplesCaptured}");
-                if (_dataAvailableCount == 0)
-                {
-                    Log("⚠️  WARNING: No data received after 2 seconds!");
-                    Log("   Possible causes:");
-                    Log("   1. No audio playing through selected device");
-                    Log("   2. Device not set as default playback");
-                    Log("   3. Driver doesn't support loopback on this device");
-                    Log("   4. Digital output may need cable connected to activate");
-                }
-            });
-        }
-        catch (Exception ex)
-        {
-            Log($"Error starting live capture: {ex.Message}");
-            Log($"Stack trace: {ex.StackTrace}");
-            StopLiveCapture();
-        }
-    }
-
-    private void StopLiveCapture()
-    {
+        var source = (AudioDevice)_sourceDevices.SelectedItem!;
+        using var enumerator = new MMDeviceEnumerator();
+        _captureDevice = enumerator.GetDevice(source.Id);
+        _capture = new WasapiLoopbackCapture(_captureDevice);
         var capture = _capture;
-        try
+        var format = capture.WaveFormat;
+        _sourceFormat.Text = $"{source.Name} | {format.SampleRate:N0} Hz, {format.BitsPerSample}-bit, {format.Channels} channel(s)";
+        _pipeline = new CaptureAudioPipeline(format, samples =>
         {
-            capture?.StopRecording();
-        }
-        catch (Exception ex)
-        {
-            Interlocked.Exchange(ref _captureFailurePending, 1);
-            Log($"Error stopping audio device: {ex.Message}");
-        }
-        finally
+            UpdateLevel(samples);
+            var mono = _converter.Convert(samples, format.SampleRate, format.Channels);
+            if (_activeMode == DecoderMode.Morse) _morseText.Enqueue(MorseDecoder.DecodeBlock(mono, ref _cwState));
+            else _decoder!.WriteAudio(mono);
+        });
+        var pipeline = _pipeline;
+        capture.DataAvailable += (_, packet) =>
         {
             try
             {
-                capture?.Dispose();
+                if (Volatile.Read(ref _sessionFailure) != null) return;
+                pipeline.PushPacket(packet.Buffer, packet.BytesRecorded);
             }
-            catch (Exception ex)
-            {
-                Interlocked.Exchange(ref _captureFailurePending, 1);
-                Log($"Error disposing audio device: {ex.Message}");
-            }
-            _capture = null;
-        }
-        StopRecording();
-        var pipeline = _capturePipeline;
-        _capturePipeline = null;
-        try
-        {
-            pipeline?.Dispose();
-        }
-        catch (Exception ex)
-        {
-            Log($"Audio analysis failed: {ex.Message}");
-            _lblRecordingStatus!.Text = "Audio analysis error";
-            _lblRecordingStatus.ForeColor = Color.OrangeRed;
-        }
-
-        // NOTE: COM is NOT unitialized here - it remains initialized for the app lifetime
-        // This is required by NAudio WASAPI classes to prevent initialization issues
-        
-        // Stop the signal meter timer
-        _signalMeterTimer?.Stop();
-        
-        // Reset signal meter to 0
-        if (_signalMeter != null)
-        {
-            _signalMeter.CurrentLevel = 0;
-        }
-        
-        _isListening = false;
-        _silenceWatchdogTimer!.Stop();
-        _btnToggleListen!.Text = "Start Live Tap";
-        _btnToggleListen!.BackColor = Color.FromArgb(60, 120, 60);
-
-        Log("Stopped live capture");
-        
-    }
-
-    /// <summary>
-    /// Starts recording the live audio stream to a WAV file.
-    /// </summary>
-    private void StartRecording()
-    {
-        if (_isRecording) return;
-        if (_capturePipeline == null || !_isListening)
-        {
-            Log("Cannot record without active live capture.");
-            return;
-        }
-        try
-        {
-            // Generate filename with timestamp
-            var timestamp = DateTime.UtcNow.ToString("yyyyMMdd_HHmmss");
-            var fileName = $"Capture_{timestamp}.wav";
-            var filePath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "Recordings", fileName);
-            
-            // Create recordings directory if it doesn't exist
-            var recordingsDir = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "Recordings");
-            Directory.CreateDirectory(recordingsDir);
-            
-            if (_capture != null)
-            {
-                _capturePipeline.StartRecording(filePath);
-                _isRecording = true;
-                _lastRecordedFilePath = filePath;
-                Log($"🎤 Started recording to: {filePath}");
-                Log($"   Native format (no gain, resampling or conversion): {_capture.WaveFormat}");
-                
-                // Update UI
-                if (_btnStartRecord != null) _btnStartRecord.Enabled = false;
-                if (_btnStopRecord != null) _btnStopRecord.Enabled = true;
-                if (_lblRecordingStatus != null) 
-                {
-                    _lblRecordingStatus.Text = "🔴 RECORDING...";
-                    _lblRecordingStatus.ForeColor = Color.Red;
-                }
-            }
-        }
-        catch (Exception ex)
-        {
-            Log($"❌ Error starting recording: {ex.Message}");
-            _isRecording = false;
-            
-            if (_btnStartRecord != null) _btnStartRecord.Enabled = true;
-            if (_lblRecordingStatus != null) 
-            {
-                _lblRecordingStatus.Text = "Error";
-                _lblRecordingStatus.ForeColor = Color.OrangeRed;
-            }
-        }
-    }
-
-    /// <summary>
-    /// Stops recording and saves the WAV file.
-    /// </summary>
-    private void StopRecording()
-    {
-        if (!_isRecording) return;
-        
-        try
-        {
-            _isRecording = false;
-            
-            var recording = _capturePipeline!.StopRecording();
-            Log($"🎬 Recording stopped: {recording.Frames} frames recorded ({recording.Seconds:F3} seconds of audio)");
-            
-            // Update UI
-            if (_btnStartRecord != null) _btnStartRecord.Enabled = true;
-            if (_btnStopRecord != null) _btnStopRecord.Enabled = false;
-            if (_lblRecordingStatus != null) 
-            {
-                _lblRecordingStatus.Text = "Not Recording";
-                _lblRecordingStatus.ForeColor = Color.WhiteSmoke;
-            }
-            
-            // Show success message
-            Log(Volatile.Read(ref _captureFailurePending) == 0
-                ? "✅ Recording saved successfully!"
-                : "Recording finalized, but capture failed; file may be incomplete.");
-        }
-        catch (Exception ex)
-        {
-            Log($"❌ Error stopping recording: {ex.Message}");
-            _btnStartRecord!.Enabled = true;
-            _btnStopRecord!.Enabled = false;
-            _lblRecordingStatus!.Text = "Recording save error";
-            _lblRecordingStatus.ForeColor = Color.OrangeRed;
-        }
-    }
-
-    /// <summary>
-    /// Handler for Start Record button.
-    /// </summary>
-    private void BtnStartRecord_Click(object? sender, EventArgs e)
-    {
-        if (!_isListening)
-        {
-            Log("⚠️  Cannot start recording: No live capture active");
-            Log("   Please click 'Start Live Tap' first to begin capturing audio.");
-            return;
-        }
-        
-        StartRecording();
-    }
-
-    /// <summary>
-    /// Handler for Stop Record button.
-    /// </summary>
-    private void BtnStopRecord_Click(object? sender, EventArgs e)
-    {
-        if (_isRecording)
-        {
-            Log("Stopping recording...");
-            StopRecording();
-        }
-    }
-
-    /// <summary>
-    /// Handler for Play Last Recording button.
-    /// </summary>
-    private void BtnPlayRecorded_Click(object? sender, EventArgs e)
-    {
-        if (string.IsNullOrEmpty(_lastRecordedFilePath))
-        {
-            Log("⚠️  No recorded file to play back");
-            Log("   Record some audio first using the '🎤 Record Stream' button.");
-            return;
-        }
-
-        // Stop any live capture if running
-        if (_isListening)
-        {
-            StopLiveCapture();
-        }
-
-        // Stop current playback if ongoing
-        StopAudioPlayback();
-
-        try
-        {
-            // Load and play the recorded file
-            _audioReader = new AudioFileReader(_lastRecordedFilePath);
-            _waveOut = new WaveOutEvent();
-            
-            Log($"▶ Playing: {_lastRecordedFilePath} ({(new FileInfo(_lastRecordedFilePath).Length / 1024):.1f} KB)");
-            Log($"   Duration: {(new TimeSpan(_audioReader.TotalTime.Ticks) / TimeSpan.FromSeconds(1)):F1}s @ {(_audioReader.WaveFormat.SampleRate)}Hz, {_audioReader.WaveFormat.Channels}-ch");
-            
-            // Set up playback completion handler
-            _waveOut.PlaybackStopped += (s, args) =>
-            {
-                Log("Playback complete");
-                _lblRecordingStatus.Text = "Not Recording";
-                _lblRecordingStatus.ForeColor = Color.WhiteSmoke;
-                _btnPlayWav!.Text = "Play / Stop Audio";
-                _audioReader?.Dispose();
-                _audioReader = null;
-            };
-            
-            // Initialize and play
-            _waveOut.Init(_audioReader);
-            _waveOut.Play();
-            
-            // Update status
-            _lblRecordingStatus.Text = "▶ Playing...";
-            _lblRecordingStatus.ForeColor = Color.LightBlue;
-        }
-        catch (Exception ex)
-        {
-            Log($"❌ Error playing recording: {ex.Message}");
-            Log(ex.StackTrace ?? "");
-        }
-    }
-
-    private void SilencWatchdogTimer_Tick(object? sender, EventArgs e)
-    {
-        if (!_isListening) return;
-
-        var elapsed = (DateTime.UtcNow - _lastAudioPacketUtc).TotalMilliseconds;
-        if (elapsed > 300)
-        {
-            _engine.Reset();
-            RenderSnapshot(new ClassificationSnapshot());
-            Log($"SQUELCHED / SILENCE (no audio for {elapsed:F0}ms)");
-            
-            // Update signal meter to show no signal on UI thread
-            if (_signalMeter != null)
-            {
-                _signalMeter.Invoke(() => _signalMeter.CurrentLevel = 0);
-            }
-        }
-    }
-
-    /// <summary>
-    /// Updates the signal meter with the current audio level (0-100).
-    /// </summary>
-    private void UpdateSignalMeter(float normalizedLevel)
-    {
-        if (_signalMeter == null) return;
-
-        // Convert normalized level (0.0 to 1.0) to percentage (0 to 100)
-        int level = (int)(normalizedLevel * 100);
-        
-        _signalMeter.CurrentLevel = level;
-    }
-
-    private void BtnBrowseWav_Click(object? sender, EventArgs e)
-    {
-        using var dialog = new OpenFileDialog
-        {
-            Filter = "WAV Audio Files (*.wav)|*.wav|All Files (*.*)|*.*",
-            Title = "Select WAV File to Analyze"
+            catch (Exception ex) { FailSession(ex); }
         };
-
-        if (dialog.ShowDialog() == DialogResult.OK)
+        capture.RecordingStopped += (_, args) =>
         {
-            _txtWavPath!.Text = dialog.FileName;
-        }
+            if (args.Exception != null) FailSession(args.Exception);
+        };
+        capture.StartRecording();
+        Log("Live loopback started. Route the SDR signal to this endpoint; idle intervals may contain no packets.");
+        UpdateControls();
     }
 
-    private async void BtnAnalyzeWav_Click(object? sender, EventArgs e)
+    private void FailSession(Exception error)
     {
-        if (string.IsNullOrWhiteSpace(_txtWavPath!.Text))
+        if (Interlocked.CompareExchange(ref _sessionFailure, error.Message, null) != null) return;
+        Log($"Decoder/capture error: {error.Message}");
+        if (_closing || !IsHandleCreated) return;
+        BeginInvoke(async () =>
         {
-            Log("No WAV file selected");
-            return;
-        }
-
-        StopLiveCapture();
-        StopAudioPlayback();
-
-        try
-        {
-            _analysisCts = new CancellationTokenSource();
-            var token = _analysisCts.Token;
-
-            _btnAnalyzeWav!.Enabled = false;
-            Log($"Starting analysis of: {_txtWavPath!.Text}");
-
-            await Task.Run(() => StreamAndAnalyzeWav(_txtWavPath.Text, token));
-
-            if (!token.IsCancellationRequested)
-            {
-                Log("Analysis complete");
-            }
-        }
-        catch (OperationCanceledException)
-        {
-            Log("Analysis cancelled");
-        }
-        catch (Exception ex)
-        {
-            Log($"Error analyzing WAV: {ex.Message}");
-        }
-        finally
-        {
-            _btnAnalyzeWav!.Enabled = true;
-        }
+            if (!_active || _ending) return;
+            _sessionFailure = error.Message;
+            await EndSessionAsync(cancelled: true);
+        });
     }
 
-    private void StreamAndAnalyzeWav(string wavPath, CancellationToken token)
+    private static void UpdateInputPcm(WaveFileWriter writer, float[] samples)
     {
-        using var reader = new AudioFileReader(wavPath);
-        Log($"WAV format: {reader.WaveFormat.SampleRate} Hz, {reader.WaveFormat.Channels} channels");
-        _engine.Reset();
+        if (samples.Any(s => s < -1 || s > 1 || !float.IsFinite(s)))
+            throw new InvalidDataException("Input exceeds PCM headroom. Reduce the SDR/source gain.");
+        writer.WriteSamples(samples, 0, samples.Length);
+    }
 
+    private void PrepareWav(string source, string target, CancellationToken token)
+    {
+        using var reader = new AudioFileReader(source);
+        using var writer = new WaveFileWriter(target, new WaveFormat(48000, 16, 1));
+        var converter = new DecoderAudioConverter();
         var buffer = new float[Math.Max(1, reader.WaveFormat.SampleRate / 20) * reader.WaveFormat.Channels];
-
-        while (token.IsCancellationRequested == false)
+        int count;
+        while ((count = reader.Read(buffer, 0, buffer.Length)) > 0)
         {
-            int samplesRead = reader.Read(buffer, 0, buffer.Length);
-            if (samplesRead == 0) break;
-
-            _engine.PushSamples(buffer.AsSpan(0, samplesRead), reader.WaveFormat.SampleRate, reader.WaveFormat.Channels);
-
-            // Update signal meter with audio level using RMS
-            float rmsLevel = CalculateRmsFromSamples(buffer.AsSpan(0, samplesRead));
-            BeginInvoke(() => UpdateSignalMeter(rmsLevel));
+            token.ThrowIfCancellationRequested();
+            UpdateLevel(buffer.AsSpan(0, count));
+            UpdateInputPcm(writer, converter.Convert(buffer.AsSpan(0, count), reader.WaveFormat.SampleRate, reader.WaveFormat.Channels));
         }
+        UpdateInputPcm(writer, converter.Flush());
     }
 
-    /// <summary>
-    /// Calculates the RMS (Root Mean Square) level from samples.
-    /// Returns value between 0.0 and 1.0.
-    /// </summary>
-    private float CalculateRmsFromSamples(ReadOnlySpan<float> samples)
+    private void ReadMorseWav(string source, CancellationToken token)
     {
-        if (samples.Length == 0) return 0f;
-
-        double sumSquares = 0;
-        foreach (var sample in samples)
+        using var reader = new AudioFileReader(source);
+        var buffer = new float[Math.Max(1, reader.WaveFormat.SampleRate / 20) * reader.WaveFormat.Channels];
+        int count;
+        while ((count = reader.Read(buffer, 0, buffer.Length)) > 0)
         {
-            sumSquares += sample * sample;
+            token.ThrowIfCancellationRequested();
+            UpdateLevel(buffer.AsSpan(0, count));
+            var mono = _converter.Convert(buffer.AsSpan(0, count), reader.WaveFormat.SampleRate, reader.WaveFormat.Channels);
+            _morseText.Enqueue(MorseDecoder.DecodeBlock(mono, ref _cwState));
         }
-
-        double rms = Math.Sqrt(sumSquares / samples.Length);
-        // Normalize: typical audio RMS is around 0.1-0.3 for normal levels
-        // Scale to 0-1 range with some smoothing
-        return (float)Math.Min(1.0, rms * 3.0);
+        _morseText.Enqueue(MorseDecoder.DecodeBlock(_converter.Flush(), ref _cwState));
     }
 
-    private void BtnPlayWav_Click(object? sender, EventArgs e)
+    private void UpdateLevel(ReadOnlySpan<float> samples)
     {
-        if (_audioReader == null)
-        {
-            StartAudioPlayback();
-        }
-        else
-        {
-            StopAudioPlayback();
-        }
+        double sum = 0;
+        foreach (var sample in samples) sum += sample * sample;
+        Volatile.Write(ref _level, samples.Length == 0 ? 0 : (float)Math.Min(1, Math.Sqrt(sum / samples.Length)));
     }
 
-    private void StartAudioPlayback()
+    private void ReceiveVoice(byte[] pcm)
     {
-        if (string.IsNullOrWhiteSpace(_txtWavPath!.Text)) return;
+        var output = _liveVoice;
+        output?.AddSamples(pcm, 0, pcm.Length);
+    }
 
+    private void StartVoicePlayback(WaveFormat format)
+    {
+        _liveVoice = new BufferedWaveProvider(format) { BufferDuration = TimeSpan.FromSeconds(2), DiscardOnBufferOverflow = false };
+        StartPlayback(_liveVoice);
+    }
+
+    private void StartPlayback(IWaveProvider provider)
+    {
+        if (_outputDevices.SelectedItem is not AudioDevice selected)
+            throw new InvalidOperationException("Select an audio output device.");
+        using var enumerator = new MMDeviceEnumerator();
+        _playbackDevice = enumerator.GetDevice(selected.Id);
+        var playback = new WasapiOut(_playbackDevice, AudioClientShareMode.Shared, true, 100);
+        _playback = playback;
+        playback.PlaybackStopped += (_, args) =>
+        {
+            if (args.Exception != null) FailSession(args.Exception);
+            if (!_closing && IsHandleCreated)
+                BeginInvoke(() => { if (_playback == playback) StopPlayback(); });
+        };
+        _playback.Init(provider);
+        _playback.Play();
+        _playSource.Text = "Stop audio";
+    }
+
+    private void StopPlayback()
+    {
+        _liveVoice = null;
+        var playback = _playback;
+        _playback = null;
+        playback?.Stop();
+        playback?.Dispose();
+        _playbackReader?.Dispose();
+        _playbackReader = null;
+        _playbackDevice?.Dispose();
+        _playbackDevice = null;
+        _playSource.Text = "Play source";
+    }
+
+    private void ToggleRecording()
+    {
         try
         {
-            _audioReader = new AudioFileReader(_txtWavPath!.Text);
-            _waveOut = new WaveOutEvent();
-            _waveOut.Init(_audioReader);
-            _waveOut.Play();
+            if (_recording)
+            {
+                var summary = _pipeline!.StopRecording();
+                _recording = false;
+                _record.Text = "Record source";
+                _recordStatus.Text = $"Saved {summary.Seconds:F1}s of source audio";
+                Log($"Original source WAV saved: {_lastRecording}");
+            }
+            else
+            {
+                var folder = Path.Combine(AppContext.BaseDirectory, "Recordings");
+                Directory.CreateDirectory(folder);
+                _lastRecording = Path.Combine(folder, $"Capture_{DateTime.Now:yyyyMMdd_HHmmss_fff}.wav");
+                _pipeline!.StartRecording(_lastRecording);
+                _recording = true;
+                _record.Text = "Stop recording";
+                _recordStatus.Text = "Recording original source audio";
+            }
+            UpdateControls();
+        }
+        catch (Exception ex) { FailSession(ex); }
+    }
 
-            Log($"Started playback: {_txtWavPath!.Text}");
-            _btnPlayWav!.Text = "Stop Playback";
+    private Task EndSessionAsync(bool cancelled)
+    {
+        if (_endTask is { IsCompleted: false }) return _endTask;
+        _endTask = EndSessionCoreAsync(cancelled);
+        return _endTask;
+    }
+
+    private async Task EndSessionCoreAsync(bool cancelled)
+    {
+        if (_ending || !_active) return;
+        _ending = true;
+        _sessionCts?.Cancel();
+        UpdateControls();
+        var decoder = _decoder;
+        var live = _capture != null;
+        try
+        {
+            if (_preparationTask != null)
+            {
+                try { await _preparationTask; }
+                catch (OperationCanceledException) when (_sessionCts!.IsCancellationRequested) { }
+            }
+            if (_backendStartupTask != null)
+            {
+                try { await _backendStartupTask; }
+                catch (OperationCanceledException) when (_sessionCts!.IsCancellationRequested) { }
+            }
         }
         catch (Exception ex)
         {
-            Log($"Error starting playback: {ex.Message}");
+            _sessionFailure = ex.Message;
+            Log($"Session preparation error: {ex.Message}");
         }
-    }
-
-    private void StopAudioPlayback()
-    {
-        if (_waveOut != null)
-        {
-            _waveOut.Stop();
-            _waveOut.Dispose();
-            _waveOut = null;
-        }
-        
-        if (_audioReader != null)
-        {
-            _audioReader.Dispose();
-            _audioReader = null;
-        }
-        
-        _btnPlayWav!.Text = "Play / Stop Audio";
-        Log("Stopped playback");
-    }
-
-    private async void BtnGenTestFiles_Click(object? sender, EventArgs e)
-    {
-        _btnGenTestFiles!.Enabled = false;
-        Log("Generating synthetic test files...");
-
         try
         {
-            await Task.Run(() => GenerateAllTestFiles());
-            Log("Generated 6 test files in TestSignals/ folder");
+            var capture = _capture;
+            try { capture?.StopRecording(); }
+            catch (Exception ex) { ShutdownError(ex); }
+            try { capture?.Dispose(); }
+            catch (Exception ex) { ShutdownError(ex); }
+            _capture = null;
+            if (_recording) ToggleRecording();
+            try { _pipeline?.Dispose(); }
+            catch (Exception ex) { ShutdownError(ex); }
+            _pipeline = null;
+            _captureDevice?.Dispose();
+            _captureDevice = null;
+            if (_activeMode == DecoderMode.Morse)
+            {
+                if (live) _morseText.Enqueue(MorseDecoder.DecodeBlock(_converter.Flush(), ref _cwState));
+                _morseText.Enqueue(MorseDecoder.Flush(ref _cwState));
+            }
+            if (decoder != null) await decoder.DisposeAsync();
+            if (_liveCompletion != null) await _liveCompletion;
         }
         catch (Exception ex)
         {
-            Log($"Error generating test files: {ex.Message}");
+            _sessionFailure = ex.Message;
+            Log($"Session shutdown error: {ex.Message}");
         }
         finally
         {
-            _btnGenTestFiles.Enabled = true;
-        }
-    }
-
-    private void GenerateAllTestFiles()
-    {
-        var modes = new[] { "DMR", "P25", "NXDN48", "YSF" };
-        var encryptedStates = new[] { false, true };
-
-        int fileCount = 0;
-        foreach (var mode in modes)
-        {
-            foreach (var encrypted in encryptedStates)
+            StopPlayback();
+            _decoder = null;
+            _liveCompletion = null;
+            _preparationTask = null;
+            _backendStartupTask = null;
+            _sessionCts?.Dispose();
+            _sessionCts = null;
+            _active = false;
+            _ending = false;
+            _recording = false;
+            _record.Text = "Record source";
+            Volatile.Write(ref _level, 0);
+            if (_results != null)
             {
-                string fileName = $"{mode}_{(encrypted ? "Encrypted" : "Clear")}.wav";
-                Core.Testing.SyntheticSignalGenerator.GenerateTestWav(fileName, mode, encrypted, durationSeconds: 5);
-                fileCount++;
+                var temporary = Path.Combine(_results, "decoder-input.wav");
+                try { if (File.Exists(temporary)) File.Delete(temporary); }
+                catch (IOException ex) { Log($"Temporary input could not be removed: {ex.Message}"); }
             }
+            DrainDisplay();
+            if (_activeMode == DecoderMode.Morse && _results != null)
+            {
+                try { File.WriteAllText(Path.Combine(_results, "morse.txt"), _transcript.Text); }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { ShutdownError(ex); }
+            }
+            if (_sessionFailure != null) _state.Text = "Error - " + _sessionFailure;
+            else if (cancelled) _state.Text = "Stopped - partial session saved";
+            else if (decoder?.VoiceFrames > 0) _state.Text = "Finished - decoded voice and frame log saved";
+            else _state.Text = _activeMode == DecoderMode.Morse ? "Morse decoding finished" : "Finished - no voice decoded; inspect the frame log";
+            UpdateControls();
         }
-
-        Log($"Generated {fileCount} test files");
+        if (!live && !cancelled && _sessionFailure == null && decoder?.VoiceFrames > 0 && _monitorVoice.Checked && !_closing)
+        {
+            try
+            {
+                _playbackReader = new AudioFileReader(decoder.VoicePath);
+                StartPlayback(_playbackReader);
+            }
+            catch (Exception ex) { Log($"Decoded voice playback failed: {ex.Message}"); StopPlayback(); }
+        }
     }
 
-    private void OnClassificationUpdated(ClassificationSnapshot snapshot)
+    private void ShutdownError(Exception ex)
     {
-        if (InvokeRequired)
+        _sessionFailure = ex.Message;
+        Log($"Session shutdown error: {ex.Message}");
+    }
+
+    protected override async void OnFormClosing(FormClosingEventArgs e)
+    {
+        if (!_closing)
         {
-            BeginInvoke(() => RenderSnapshot(snapshot));
+            e.Cancel = true;
+            _closing = true;
+            await EndSessionAsync(cancelled: true);
+            StopPlayback();
+            _displayTimer.Stop();
+            _displayTimer.Dispose();
+            Close();
             return;
         }
-
-        RenderSnapshot(snapshot);
-    }
-
-    private void RenderSnapshot(ClassificationSnapshot snapshot)
-    {
-        var features = snapshot.Features;
-        var bestMatch = snapshot.BestMatch;
-
-        // Update primary mode label
-        if (features.HasSignal && bestMatch.ConfidencePercent > 50)
-        {
-            _lblPrimaryMode!.Text = $"{bestMatch.ProtocolName} ({bestMatch.ConfidencePercent:F0}%)";
-            _lblPrimaryMode!.ForeColor = Color.White;
-        }
-        else if (!features.HasSignal)
-        {
-            _lblPrimaryMode!.Text = "WAITING FOR SIGNAL";
-            _lblPrimaryMode!.ForeColor = Color.FromArgb(200, 200, 200);
-        }
-        else
-        {
-            _lblPrimaryMode!.Text = "SEARCHING...";
-            _lblPrimaryMode!.ForeColor = Color.Yellow;
-        }
-
-        // Update encryption banner
-        switch (bestMatch.Encryption)
-        {
-            case EncryptionState.Clear:
-                _lblEncryptionBanner!.Text = "CLEAR VOICE";
-                _lblEncryptionBanner!.ForeColor = Color.FromArgb(60, 200, 60);
-                break;
-            case EncryptionState.EncryptedHeaderFlag:
-            case EncryptionState.LikelyEncryptedHighEntropy:
-                _lblEncryptionBanner!.Text = $"ENCRYPTED ({bestMatch.EncryptionDetails})";
-                _lblEncryptionBanner!.ForeColor = Color.FromArgb(220, 50, 50);
-                break;
-            default:
-                _lblEncryptionBanner!.Text = "NO LOCK";
-                _lblEncryptionBanner!.ForeColor = Color.Gray;
-                break;
-        }
-
-        // Update Morse decoded text
-        if (!string.IsNullOrEmpty(bestMatch.DecodedText) && bestMatch.Category == ProtocolCategory.HfDigital)
-        {
-            _lblMorseText!.Text = $"Morse: {bestMatch.DecodedText}";
-            _lblMorseText!.ForeColor = Color.FromArgb(100, 220, 100);
-        }
-        else if (!features.HasSignal)
-        {
-            _lblMorseText!.Text = "Morse: --";
-            _lblMorseText!.ForeColor = Color.Gray;
-        }
-
-        // Update telemetry grid
-        var labels = new[] { "RF Occupied BW:", "Symbol Rate:", "Sync Word Lock:", "Payload Entropy:", "4-FSK Eye Score:" };
-        var values = _telemetryValues ?? new Label[5];
-
-        values[0].Text = $"{features.OccupiedBandwidthHz:F0} Hz";
-        values[1].Text = $"{features.EstimatedBaudRate:F0} baud ({features.BaudConfidence * 100:F0}%)";
-        values[2].Text = bestMatch.SyncLocked ? $"LOCKED (Hamming={bestMatch.SyncHammingDistance})" : "SEARCHING";
-        if (features.PolarityInverted) values[2].Text += " [INVERTED]";
-        values[3].Text = $"{features.PayloadEntropy:F2} bits/byte";
-        values[4].Text = $"{features.FourLevelSymmetryScore * 100:F0}%";
-
-        // Update protocol scoreboard
-        _lstProtocolScores!.Items.Clear();
-        foreach (var score in snapshot.AllScores)
-        {
-            var item = new ListViewItem(score.ProtocolName);
-            item.SubItems.Add($"{score.ConfidencePercent:F0}%");
-            item.SubItems.Add(bestMatch.SyncLocked ? "LOCKED" : "SEARCHING");
-            item.SubItems.Add(score.Encryption.ToString());
-
-            if (score.ConfidencePercent >= bestMatch.ConfidencePercent)
-                item.BackColor = Color.FromArgb(50, 60, 80);
-
-            _lstProtocolScores.Items.Add(item);
-        }
-
-        // Update spectrum and eye control
-        _spectrumAndEyeControl!.UpdateDisplay(features.SpectrumDb, features.SymbolHistogram, features.OccupiedBandwidthHz);
-    }
-
-    private void Log(string message)
-    {
-        if (InvokeRequired)
-        {
-            BeginInvoke(() => Log(message));
-            return;
-        }
-
-        var timestamp = DateTime.Now.ToString("HH:mm:ss.fff");
-        _txtLog!.AppendText($"[{timestamp}] {message}{Environment.NewLine}");
-        _txtLog!.SelectionStart = _txtLog!.TextLength;
-        _txtLog!.ScrollToCaret();
-
-        // Keep log size manageable
-        if (_txtLog!.Lines.Length > 1000)
-        {
-            _txtLog!.Clear();
-        }
-    }
-
-    protected override void OnFormClosing(FormClosingEventArgs e)
-    {
-        _analysisCts?.Cancel();
-        StopLiveCapture();
-        StopAudioPlayback();
-        _engine.Dispose();
         base.OnFormClosing(e);
     }
 }

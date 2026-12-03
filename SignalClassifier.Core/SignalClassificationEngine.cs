@@ -4,6 +4,10 @@ using SignalClassifier.Core.Protocols;
 
 namespace SignalClassifier.Core;
 
+/// <summary>
+/// Legacy experimental sync classifier, not a digital frame or voice decoder.
+/// The workbench uses DSD-FME for digital decoding and the streaming CW decoder.
+/// </summary>
 public sealed class SignalClassificationEngine : IDisposable
 {
     private readonly List<IProtocolDetector> _detectors = new();

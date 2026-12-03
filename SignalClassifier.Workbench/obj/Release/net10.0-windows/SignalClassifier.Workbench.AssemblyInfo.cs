@@ -13,7 +13,7 @@ using System.Reflection;
 [assembly: System.Reflection.AssemblyCompanyAttribute("SignalClassifier.Workbench")]
 [assembly: System.Reflection.AssemblyConfigurationAttribute("Release")]
 [assembly: System.Reflection.AssemblyFileVersionAttribute("1.0.0.0")]
-[assembly: System.Reflection.AssemblyInformationalVersionAttribute("1.0.0+65f5481691472004c46d9fc054097ece23dcde93")]
+[assembly: System.Reflection.AssemblyInformationalVersionAttribute("1.0.0+3f34e41277474f891bfc1e9358074d054235572e")]
 [assembly: System.Reflection.AssemblyProductAttribute("SignalClassifier.Workbench")]
 [assembly: System.Reflection.AssemblyTitleAttribute("SignalClassifier.Workbench")]
 [assembly: System.Reflection.AssemblyVersionAttribute("1.0.0.0")]

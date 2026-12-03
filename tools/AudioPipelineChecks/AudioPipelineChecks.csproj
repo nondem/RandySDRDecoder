@@ -9,5 +9,7 @@
     <ProjectReference Include="..\..\SignalClassifier.Workbench\SignalClassifier.Workbench.csproj" />
     <Compile Include="..\..\SignalClassifier.Workbench\CaptureAudioPipeline.cs" Link="CaptureAudioPipeline.cs" />
     <Compile Include="..\..\SignalClassifier.Core\DSP\StreamingResampler.cs" Link="StreamingResampler.cs" />
+    <Compile Include="..\..\SignalClassifier.Workbench\DsdDecoderSession.cs" Link="DsdDecoderSession.cs" />
+    <Compile Include="..\..\SignalClassifier.Workbench\DecoderMode.cs" Link="DecoderMode.cs" />
   </ItemGroup>
 </Project>
